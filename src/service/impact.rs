@@ -46,6 +46,79 @@ impl ImpactEndpoint {
     }
 }
 
+// Match Python calls at the provider's exact token range. Other
+// languages retain line-level corroboration, not a dispatch guarantee.
+fn review_lines<'a>(
+    calls: &'a [CodeEdge],
+    locations: &'a Value,
+) -> impl Iterator<Item = (&'a CodeEdge, Option<&'a Value>)> {
+    let mut matches = std::collections::HashMap::new();
+    for location in locations.as_array().into_iter().flatten() {
+        let e = &location["evidence"];
+        let Some((path, line)) = e["file_path"].as_str().zip(e["start_line"].as_u64()) else {
+            continue;
+        };
+        let col = if path.ends_with(".py") {
+            let Some(start) = location["start_column"].as_u64() else {
+                continue;
+            };
+            Some(start)
+        } else {
+            None
+        };
+        matches.entry((path, line, col)).or_insert(location);
+    }
+
+    let mut seen = HashSet::new();
+    let mut supported = Vec::new();
+    let mut weak = Vec::new();
+    for call in calls {
+        let path = call.file_path.as_str();
+        let (line, col) = if path.ends_with(".py") {
+            let Some((line, col)) = call
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("call_position"))
+                .and_then(|s| s.split_once(':'))
+                .and_then(|(l, c)| l.parse::<u64>().ok().zip(c.parse::<u64>().ok()))
+            else {
+                continue;
+            };
+            (line, Some(col))
+        } else {
+            (u64::from(call.line), None)
+        };
+        let location = matches.get(&(path, line, col)).copied().filter(|site| {
+            col.is_none_or(|start| {
+                site["evidence"]["end_line"] == line
+                    && call.target_name.as_deref().is_some_and(|name| {
+                        site["end_column"] == start + name.encode_utf16().count() as u64
+                    })
+            })
+        });
+        if let Some(site) = location {
+            if seen.insert((path, line)) {
+                supported.push((call, Some(site)));
+            }
+        } else if call.metadata.as_ref().is_some_and(|m| {
+            m.get("resolution").map(String::as_str) == Some("unresolved_receiver")
+                && m.get("candidate_count").map(String::as_str) == Some("1")
+        }) {
+            weak.push(call);
+        }
+    }
+    // A short page must not contain only guesses. Keep bounded space for
+    // unmatched lines on longer pages and show corroborated sites first.
+    if !supported.is_empty() {
+        for call in weak {
+            if seen.insert((call.file_path.as_str(), u64::from(call.line))) {
+                supported.push((call, None));
+            }
+        }
+    }
+    supported.into_iter()
+}
+
 impl CodeFacts {
     /// Find reverse static dependencies and forward container members. Every
     /// transition costs one hop and carries a deterministic shortest witness
@@ -78,13 +151,17 @@ impl CodeFacts {
                         "status": "ambiguous",
                         "symbol": options.symbol,
                         "matches": matches,
-                        "message": "Use an exact symbol id or add file_path; CodeFacts does not guess.",
+                        "message": super::ambiguity_hint(&matches),
                     }));
                 }
             };
 
             let mut queue = VecDeque::from([(ImpactEndpoint::Symbol(definition.clone()), 0)]);
             let mut visited = HashSet::from([definition.id.clone()]);
+            let mut extra = Vec::new();
+            // The seed starts in visited and is not itself a caller witness.
+            // Only attach more lines to a direct call already in affected.
+            let mut direct_callers = HashSet::new();
             let mut affected = Vec::new();
             let mut tests = Vec::new();
             let mut edges_examined = 0;
@@ -105,6 +182,15 @@ impl CodeFacts {
                     let forward = edge.kind == EdgeKind::Contains;
                     let next_id = if forward { &edge.target } else { &edge.source };
                     if visited.contains(next_id) {
+                        // Keep additional direct occurrences without changing
+                        // the canonical shortest witness or queue membership.
+                        if distance == 0
+                            && edge.kind == EdgeKind::Calls
+                            && direct_callers.contains(next_id)
+                            && extra.len() <= limit
+                        {
+                            extra.push(json!({"evidence":self.edge_evidence(&edge)?}));
+                        }
                         continue;
                     }
                     // Inspect the depth frontier too: reaching max_depth alone
@@ -134,6 +220,9 @@ impl CodeFacts {
                     if reached.is_test() {
                         tests.push(entry.clone());
                     }
+                    if distance == 0 && edge.kind == EdgeKind::Calls {
+                        direct_callers.insert(next_id.clone());
+                    }
                     affected.push(entry);
                     visited.insert(reached.id().to_string());
                     queue.push_back((reached, distance + 1));
@@ -145,7 +234,7 @@ impl CodeFacts {
             }
 
             let exhausted = !depth_limit_reached && !node_limit_reached && !edge_limit_reached;
-            Ok(json!({
+            let mut result = json!({
                 "freshness": freshness,
                 "status": "ok",
                 "definition": self.symbol_fact(owners, &definition)?,
@@ -170,9 +259,110 @@ impl CodeFacts {
                     "edge_work_limit": EDGE_WORK_LIMIT,
                 },
                 "message": "Impact follows stored confirmed static dependencies in reverse and container membership forward, counting every transition as one hop. Imports can reach indexed file snapshots; file anchors continue over stored Imports edges and file-to-symbol membership is not inferred. Heuristic and unresolved bindings are excluded; extraction gaps and runtime dispatch can omit dependencies. Tests are reachable test-associated symbols, not a runnable-test list.",
-            }))
+            });
+            if let Some(review) = self.direct_review(&definition, limit, extra)? {
+                result["review"] = review;
+            }
+            Ok(result)
         })();
         result.map(|value| owners.finish(value))
+    }
+
+    // Restrict sibling declarations to the same verified overload family.
+    // The semantic query still targets only the selected implementation.
+    fn review_targets(&self, node: &CodeNode) -> Result<Vec<String>> {
+        if node.language == crate::types::Language::Python
+            && matches!(node.kind, NodeKind::Method | NodeKind::Function)
+        {
+            let mut family = self.store.get_nodes_by_name(&node.name)?;
+            family.retain(|candidate| candidate.file_path == node.file_path);
+            if let Some(i) = self.python_overload_implementation(&family)? {
+                if family[i].id == node.id {
+                    return Ok(family.into_iter().map(|n| n.id).collect());
+                }
+            }
+        }
+        Ok(vec![node.id.clone()])
+    }
+
+    // A line may contain multiple receivers or a non-call reference. Even a
+    // matching provider range does not establish which call was dispatched.
+    fn direct_review(
+        &self,
+        node: &CodeNode,
+        limit: usize,
+        mut sites: Vec<Value>,
+    ) -> Result<Option<Value>> {
+        let mut truncated = sites.len() > limit;
+        sites.truncate(limit);
+        let mut review = json!({});
+        if self.lsp.needs_indexed_snapshot(node) {
+            let targets = self.review_targets(node)?;
+            let calls = self.store.candidate_calls(&targets, EDGE_WORK_LIMIT + 1)?;
+            if !calls.is_empty() {
+                truncated |= calls.len() > EDGE_WORK_LIMIT;
+                let mut semantic = self.semantic_references(node, usize::MAX)?;
+                truncated |= semantic["truncated"] == true;
+                let locations = semantic
+                    .as_object_mut()
+                    .and_then(|object| object.remove("locations"))
+                    .unwrap_or_default();
+                let rows: Vec<_> =
+                    review_lines(&calls[..calls.len().min(EDGE_WORK_LIMIT)], &locations).collect();
+                let strong = rows.partition_point(|(_, site)| site.is_some());
+                let room = limit - sites.len();
+                let weak = (rows.len() - strong)
+                    .min(8)
+                    .min((room / 4).max(room.saturating_sub(strong)));
+                let keep = strong.min(room - weak);
+                truncated |= rows.len() > keep + weak;
+                for (call, site) in rows[..keep].iter().chain(&rows[strong..strong + weak]) {
+                    if let Some(site) = site {
+                        sites.push((*site).clone());
+                    } else {
+                        sites.push(json!({"evidence":self.edge_evidence(call)?, "resolution":"unresolved_receiver"}));
+                    }
+                }
+                // Only spend a second provider query on an otherwise empty
+                // method review. A reference to the parent is conditional.
+                if sites.is_empty() && semantic["status"] == "ok" {
+                    if let Some(parent) = self.python_parent_method(node)? {
+                        let mut refs = self.semantic_references(&parent, usize::MAX)?;
+                        truncated |= refs["truncated"] == true;
+                        let base_locations = refs
+                            .as_object_mut()
+                            .and_then(|r| r.remove("locations"))
+                            .unwrap_or_default();
+                        for (_, site) in review_lines(
+                            &calls[..calls.len().min(EDGE_WORK_LIMIT)],
+                            &base_locations,
+                        ) {
+                            let Some(site) = site else { continue };
+                            if sites.len() >= limit {
+                                truncated = true;
+                                break;
+                            }
+                            let mut row = site.clone();
+                            row["evidence"]["confidence"] = json!("conditional");
+                            sites.push(row);
+                        }
+                        review["contract"] = json!({
+                            "method": self.symbol_fact(&RustImplProjection::default(), &parent)?,
+                            "semantic": refs,
+                            "note": "Conditional sites match calls to this base method. Verify the receiver before attributing them to the selected override."
+                        });
+                    }
+                }
+                review["semantic"] = semantic;
+            }
+        }
+        if !truncated && sites.is_empty() && review.get("semantic").is_none() {
+            return Ok(None);
+        }
+        review["sites"] = Value::Array(sites);
+        review["truncated"] = json!(truncated);
+        review["note"] = json!("Static sites are additional direct calls. Semantic sites match a provider reference by Python name range or by line for other languages. Heuristic sites have one indexed candidate but no matching provider location. Neither proves dispatch or coverage. Missing matches do not exclude callers.");
+        Ok(Some(review))
     }
 
     fn impact_endpoint(&self, id: &str, import_endpoint: bool) -> Result<ImpactEndpoint> {
@@ -345,6 +535,125 @@ mod tests {
     }
 
     #[test]
+    fn review_intersects_files_and_lines_and_separates_unresolved_receivers() {
+        let mut single = edge("a", "b", EdgeKind::Calls, 4);
+        single.metadata = Some(HashMap::from([
+            ("candidate_count".into(), "1".into()),
+            ("resolution".into(), "unresolved_receiver".into()),
+        ]));
+        let mut other = single.clone();
+        other.line = 5;
+        other
+            .metadata
+            .as_mut()
+            .unwrap()
+            .insert("candidate_count".into(), "2".into());
+        let matched = edge("a", "b", EdgeKind::Calls, 3);
+        let calls = [matched.clone(), matched, single, other];
+        let loc = |path: &str, line: u32| serde_json::json!({"evidence":{"file_path":path,"start_line":line,"confidence":"semantic"}});
+        let input = serde_json::json!([
+            loc("other.go", 5),
+            loc("fixture.go", 3),
+            loc("fixture.go", 3)
+        ]);
+        let unrelated = serde_json::json!([loc("other.go", 3)]);
+        assert_eq!(super::review_lines(&calls, &unrelated).count(), 0);
+        let rows: Vec<_> = super::review_lines(&calls, &input)
+            .map(|(c, s)| (c.line, s.is_some()))
+            .collect();
+        assert_eq!(rows, [(3, true), (4, false)]);
+        assert_eq!(
+            super::review_lines(&calls, &serde_json::Value::Null).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn python_review_checks_the_called_token_and_top_level_file() {
+        let f = Fixture::new(&[(
+            "m.py",
+            "class A:\n    def run(self): pass\na = A()\n'🙂', a.run, a.run()\n",
+        )]);
+        let methods = f.facts.store.get_nodes_by_name("run").unwrap();
+        let calls = f
+            .facts
+            .store
+            .candidate_calls(&[methods[0].id.clone()], 10)
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].source, "file:m.py");
+        let loc = |start: u32, end: u32| {
+            json!([{"start_column":start,"end_column":end,
+            "evidence":{"file_path":"m.py","start_line":4,"end_line":4}}])
+        };
+        assert_eq!(review_lines(&calls, &loc(8, 11)).count(), 0);
+        assert_eq!(review_lines(&calls, &loc(15, 17)).count(), 0);
+        assert_eq!(review_lines(&calls, &loc(15, 18)).count(), 1);
+    }
+
+    #[test]
+    fn python_review_keeps_ambiguous_bare_function_calls() {
+        let f = Fixture::new(&[("m.py", "def escape(x): pass\nclass Item:\n    def escape(self): pass\ndef run(x): return escape(x)\n")]);
+        let method = f
+            .facts
+            .store
+            .get_nodes_by_name("escape")
+            .unwrap()
+            .into_iter()
+            .find(|m| m.kind == NodeKind::Function)
+            .unwrap();
+        let calls = f.facts.store.candidate_calls(&[method.id], 10).unwrap();
+        let loc = json!([{"start_column":19,"end_column":25,
+            "evidence":{"file_path":"m.py","start_line":4,"end_line":4}}]);
+        assert_eq!(review_lines(&calls, &loc).count(), 1);
+    }
+
+    #[test]
+    fn parent_lookup_requires_unshadowed_single_inheritance() {
+        for (source, ok) in [
+            ("from .base import A\nclass B(A):", true),
+            ("from .base import A\nclass C(A): pass\nclass B(A):", true),
+            ("from .elsewhere import A\nclass B(A):", false),
+            ("from .base import A\nA = another\nclass B(A):", false),
+            ("from .base import A\nclass B(A, Other):", false),
+            (
+                "from .base import A\nfrom .more import *\nclass B(A):",
+                false,
+            ),
+            ("from .base import A as Different\nclass B(A):", false),
+        ] {
+            let file = format!("{source}\n    def run(self): pass\n");
+            let f = Fixture::new(&[
+                ("base.py", "class A:\n    def run(self): pass\n"),
+                ("b.py", &file),
+            ]);
+            let method = f
+                .facts
+                .store
+                .get_nodes_by_name("run")
+                .unwrap()
+                .into_iter()
+                .find(|m| m.file_path == "b.py")
+                .unwrap();
+            let parent = f.facts.python_parent_method(&method).unwrap();
+            assert_eq!(parent.is_some(), ok, "{source}");
+        }
+    }
+
+    #[test]
+    fn seed_self_edge_is_not_an_additional_witness() {
+        let fixture = synthetic();
+        seed(
+            &fixture,
+            &["seed"],
+            &[edge("seed", "seed", EdgeKind::Calls, 1)],
+        );
+        let result = fixture.impact("seed", 1, 5);
+        assert!(names(&result).is_empty());
+        assert!(result.get("review").is_none());
+    }
+
+    #[test]
     fn impact_go_chain_branch_cycle_repeat_and_test_evidence() {
         let source = "package fixture\nfunc leaf() {}\nfunc middle() {\n leaf()\n leaf()\n}\nfunc branch() { leaf() }\nfunc entry() { middle(); branch() }\nfunc cycleA() { leaf(); cycleB() }\nfunc cycleB() { cycleA() }\nfunc disconnected() {}\n";
         let fixture = Fixture::new(&[
@@ -368,6 +677,11 @@ mod tests {
             .iter()
             .find(|entry| entry["symbol"]["name"] == "middle")
             .unwrap();
+        assert_eq!(result["review"]["sites"][0]["evidence"]["start_line"], 5);
+        assert_eq!(
+            result["review"]["sites"][0]["evidence"]["confidence"],
+            "static"
+        );
         assert_eq!(middle["distance"], 1);
         assert_eq!(middle["witness"]["from"]["name"], "middle");
         assert_eq!(middle["witness"]["to"]["name"], "leaf");
@@ -402,6 +716,7 @@ mod tests {
         let ambiguous = fixture.impact("Run", 3, 20);
         assert_eq!(ambiguous["status"], "ambiguous");
         assert_eq!(ambiguous["matches"].as_array().unwrap().len(), 3);
+        assert!(ambiguous["message"].as_str().unwrap().contains("file_path"));
         let id = ambiguous["matches"][0]["id"].as_str().unwrap();
         let exact = fixture.impact(id, 3, 20);
         assert_eq!(exact["definition"]["id"], id);
@@ -426,6 +741,12 @@ mod tests {
             .unwrap();
         assert_eq!(same_file["status"], "ambiguous");
         assert_eq!(same_file["matches"].as_array().unwrap().len(), 2);
+        let hint = same_file["message"].as_str().unwrap();
+        assert!(hint.contains("verbatim") && !hint.contains("file_path"));
+        assert_eq!(
+            fixture.facts.expand("Run", Some("left.go"), None).unwrap()["message"],
+            hint
+        );
         assert_eq!(fixture.impact("missing", 3, 20)["status"], "not_found");
     }
 

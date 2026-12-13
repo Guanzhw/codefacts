@@ -24,6 +24,8 @@ use crate::types::{CodeEdge, CodeNode, EdgeKind, NodeKind};
 mod expand;
 mod explore;
 mod impact;
+mod python_contract;
+mod python_overload;
 mod rust_impl;
 pub use expand::ExpandSection;
 pub use explore::{ExploreOptions, ExploreRead};
@@ -871,7 +873,7 @@ impl CodeFacts {
                         "status": "ambiguous",
                         "symbol": symbol,
                         "matches": matches,
-                        "message": "Use an exact symbol id or add file_path; CodeFacts does not guess."
+                        "message": ambiguity_hint(&matches)
                     }));
                 }
                 SymbolResolution::One(node) => node,
@@ -1240,8 +1242,26 @@ impl CodeFacts {
         }
         let requested_file = file_path.map(|path| self.relative_path(path)).transpose()?;
         let mut matches = self.store.get_nodes_by_name(symbol)?;
+        // Preserve existing literal names (including dotted names) and IDs.
+        // A qualified lookup must match the indexed owner exactly, never
+        // fall back to a similarly named method on another class.
+        if matches.is_empty() {
+            if let Some((owner, name)) = symbol.rsplit_once('.') {
+                if !owner.is_empty() && !name.is_empty() {
+                    matches = self.store.get_nodes_by_name(name)?;
+                    matches.retain(|n| {
+                        n.language == crate::types::Language::Python
+                            && n.kind == NodeKind::Method
+                            && n.qualified_name.as_deref() == Some(symbol)
+                    });
+                }
+            }
+        }
         if let Some(file) = requested_file {
             matches.retain(|node| node.file_path == file);
+            if let Some(index) = self.python_overload_implementation(&matches)? {
+                return Ok(SymbolResolution::One(matches.swap_remove(index)));
+            }
         }
         match matches.len() {
             0 => Ok(SymbolResolution::NotFound),
@@ -1722,6 +1742,10 @@ impl CodeFacts {
 }
 
 impl CodeFactsRegistry {
+    pub(crate) fn requires_repository_root(&self) -> bool {
+        self.default_root.is_none()
+    }
+
     /// Create a registry with an optional default repository. Omitting the
     /// default never infers the process working directory: callers must pass
     /// `repository_root` to each MCP tool invocation instead.
@@ -1795,6 +1819,19 @@ pub fn default_database_path(root: &Path) -> PathBuf {
         return PathBuf::from(state_dir).join(format!("{}.sqlite", hex::encode(&digest[..12])));
     }
     root.join(".codefacts").join("index.sqlite")
+}
+
+// resolve_symbol has already filtered by file_path. Keep the hints the
+// same size so changing the route cannot displace a bounded candidate.
+fn ambiguity_hint(matches: &[SymbolFact]) -> &'static str {
+    if matches
+        .windows(2)
+        .any(|pair| pair[0].evidence.file_path != pair[1].evidence.file_path)
+    {
+        "Pass an exact id as symbol or use file_path to narrow the matches."
+    } else {
+        "Copy the chosen id from matches verbatim into the symbol argument."
+    }
 }
 
 enum SymbolResolution {

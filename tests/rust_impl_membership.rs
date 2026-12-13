@@ -398,7 +398,7 @@ fn version_ten_refresh_rebuilds_membership_atomically_and_then_returns_to_increm
     )
     .unwrap();
     let facts = CodeFacts::open_with_lsp(repository.path(), &database, LspMode::Off).unwrap();
-    assert_eq!(metadata(&conn, "fact_extraction_version"), "11");
+    assert_eq!(metadata(&conn, "fact_extraction_version"), "13");
     assert_eq!(metadata(&conn, "full_reindex_required"), "1");
     conn.execute_batch("CREATE TRIGGER abort_impl_refresh BEFORE UPDATE OF value ON index_metadata WHEN OLD.key='generation' BEGIN SELECT RAISE(ABORT, 'injected impl refresh failure'); END;").unwrap();
     assert!(facts

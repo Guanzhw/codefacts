@@ -127,7 +127,7 @@ fn handle_request(
             "serverInfo": server_info()
         }),
         Some("tools/list") => json!({
-            "tools": tool_definitions(tools),
+            "tools": tool_definitions(tools, projects.requires_repository_root()),
             "ttlMs": TOOL_LIST_CACHE_TTL_MS,
             "cacheScope": TOOL_LIST_CACHE_SCOPE
         }),
@@ -281,6 +281,60 @@ fn call_tool(
         .unwrap_or_default();
     if name == "explore" {
         let repository_root = optional_string(&arguments, "repository_root")?;
+        if let Some(value) = arguments.get("state_fields") {
+            if arguments.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "file_path" | "state_fields" | "repository_root" | "max_bytes"
+                )
+            }) {
+                return Err(CodeFactsError::Mcp("state_fields requires file_path and accepts only repository_root and max_bytes alongside it".into()));
+            }
+            let names: Vec<String> = serde_json::from_value(value.clone())
+                .map_err(|e| CodeFactsError::Mcp(format!("invalid state_fields: {e}")))?;
+            let path = required_string(&arguments, "file_path")?;
+            let budget = optional_positive_integer(&arguments, "max_bytes")?;
+            let text = projects
+                .project(repository_root)?
+                .state_sites(path, &names, budget)?;
+            return Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false }));
+        }
+        let list_only = match arguments.get("test_listing") {
+            Some(Value::Bool(value)) if arguments.contains_key("test_terms") => *value,
+            Some(_) => {
+                return Err(CodeFactsError::Mcp(
+                    "test_listing must be a boolean with test_terms".into(),
+                ))
+            }
+            None => false,
+        };
+        for key in ["test_terms", "call_names", "definition_names"] {
+            let Some(value) = arguments.get(key) else {
+                continue;
+            };
+            if arguments.keys().any(|k| {
+                k != key
+                    && k != "test_listing"
+                    && !matches!(k.as_str(), "path_prefix" | "repository_root" | "max_bytes")
+            }) {
+                return Err(CodeFactsError::Mcp(format!(
+                    "{key} only accepts path_prefix, max_bytes and repository_root"
+                )));
+            }
+            let terms: Vec<String> = serde_json::from_value(value.clone())
+                .map_err(|error| CodeFactsError::Mcp(format!("invalid {key}: {error}")))?;
+            let prefix = optional_string(&arguments, "path_prefix")?;
+            let budget = optional_positive_integer(&arguments, "max_bytes")?;
+            let project = projects.project(repository_root)?;
+            let text = if key == "test_terms" {
+                project.test_scopes(&terms, prefix, budget, list_only)?
+            } else if key == "definition_names" {
+                project.definitions(&terms, prefix, budget)?
+            } else {
+                project.call_sites(&terms, prefix, budget)?
+            };
+            return Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false }));
+        }
         let reads = arguments
             .get("reads")
             .map(|value| {
@@ -555,13 +609,37 @@ fn write_json(output: &mut impl Write, value: Value) -> Result<()> {
     output.flush().map_err(CodeFactsError::Io)
 }
 
-fn tool_definitions(tools: ToolProfile) -> Vec<Value> {
+fn tool_definitions(tools: ToolProfile, root_required: bool) -> Vec<Value> {
     vec![
         json!({
             "name": "explore",
-            "description": "Orient in an unfamiliar repository, locate implementation from code terms, or read cited source ranges. Omit query for an entry/module map; use query for ranked, source-verified candidates and path_prefix to narrow scope. Complete small definitions are returned when space permits; use reads to batch up to eight ranges when source is incomplete. Text output includes freshness, locations and omissions within max_bytes. Lexical candidates require judgment. Set repository_root for a rootless server.",
+            "description": "Orient in an unfamiliar repository, locate implementation from code terms, or read cited source ranges. For Python state changes and cleanup, pair file_path with state_fields to group self.field uses by name. Use definition_names for exact bare or dot-qualified names with locations and whole definitions when space permits. Use call_names for indexed call candidates by spelling with source and scope. Check receiver identity. Use test_terms for tests containing all words, including embedded examples. Omit all selectors for an entry/module map; use query for ranked, source-verified candidates and path_prefix to narrow scope. Complete small definitions are returned when space permits; use reads to batch up to eight ranges when source is incomplete. Text output includes freshness, locations and omissions within max_bytes. Lexical candidates require judgment. Set repository_root for a rootless server.",
             "inputSchema": schema(json!({
                 "repository_root": repository_root_schema(),
+                "test_listing": {
+                    "type": "boolean",
+                    "description": "With test_terms, return matching names and source ranges only. Default listing budget 9000 bytes."
+                },
+                "test_terms": {
+                    "type": "array", "minItems": 1, "maxItems": 8,
+                    "description": "Read test-associated functions containing all words anywhere in one definition, including strings and comments. Case-insensitive identifiers or underscore components. Lexical matches only. Accepts test_listing, path_prefix, max_bytes and repository_root.",
+                    "items": {"type":"string","pattern":"^[A-Za-z0-9_]+$","maxLength":128}
+                },
+                "state_fields": {
+                    "type": "array", "maxItems": 12,
+                    "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$" },
+                    "description": "Requires file_path (.py). List bare fields or [] for all. Shows reads, assignments, deletions and method calls on literal self.field by lexical scope, including subscripts. Excludes direct self.method() and aliases. Calls do not prove mutation. Optional max_bytes (default 9000) and repository_root only."
+                },
+                "definition_names": {
+                    "type": "array", "minItems": 1, "maxItems": 8,
+                    "description": "Look up a bare name or exact indexed label like Client.send. A missing label may be unindexed. Includes alternatives without inferring dispatch. Accepts only path_prefix, max_bytes and repository_root alongside definition_names.",
+                    "items": {"type":"string","pattern":"^[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$","maxLength":128}
+                },
+                "call_names": {
+                    "type": "array", "minItems": 1, "maxItems": 8,
+                    "description": "Show indexed call candidates by exact bare name, including unresolved receivers. Optional path_prefix and max_bytes. Omit definition_names, test_terms, query, file_path, start_line and reads.",
+                    "items": {"type":"string","pattern":"^[A-Za-z_][A-Za-z0-9_]*$","maxLength":128}
+                },
                 "query": string_schema("Task/behavior description or code terms; omit for repository orientation"),
                 "path_prefix": string_schema("Optional repository-relative file or directory scope"),
                 "file_path": string_schema("Read a known repository-relative indexed source file or package.json/Cargo.toml; omit query/path_prefix"),
@@ -579,15 +657,23 @@ fn tool_definitions(tools: ToolProfile) -> Vec<Value> {
             }), &[]),
             "annotations": read_only_annotations()
         }),
-        tool("impact", "Trace bounded static dependents of one confirmed symbol through calls, references, inheritance, implementations and imports; include stored container members. Returns shortest graph-hop distances, witness relationships, test-associated symbols and explicit cutoffs. Use a symbol id or file_path to disambiguate. Results retain extracted static uncertainty and do not establish complete runtime or Go type-system impact.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name or exact symbol id"), "file_path": string_schema("Optional selected-project-relative disambiguator"), "max_depth": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Maximum static graph hops, including container-member transitions" }, "limit": limit_schema(), "format": { "type": "string", "enum": ["compact","full","markdown"] } }), &["symbol"])),
+        tool("impact", "Trace bounded static dependents of one confirmed symbol through calls, references, inheritance, implementations and imports; include stored container members. Returns shortest graph-hop distances, witness relationships, test-associated symbols and explicit cutoffs. Separate review sites can show repeated calls, semantic matches and unverified receiver candidates. Use a symbol id or file_path to disambiguate. Results retain extracted static uncertainty and do not establish complete runtime or Go type-system impact.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name, Python Class.method or exact symbol id"), "file_path": string_schema("Optional selected-project-relative disambiguator"), "max_depth": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Maximum static graph hops, including container-member transitions" }, "limit": limit_schema(), "format": { "type": "string", "enum": ["compact","full","markdown"] } }), &["symbol"])),
         tool("map", "Repository structure, language mix, and symbol counts. Use for an overview; start with search when a symbol or code term is already known. Set repository_root to select a project.", schema(json!({ "repository_root": repository_root_schema() }), &[])),
         tool("search", "Find source-backed symbols, endpoints, and documentation headings. Start with a known identifier or a short code term; exact symbol names rank first, and FTS words match prefixes joined by AND. For an empty result, shorten to one distinctive term or use ordinary text search to discover an identifier. detail=context includes bounded definition source and direct relationships; use it when investigating behavior to avoid a separate definition read. Narrow with kind/path_prefix/scope. Set repository_root to select a project. Continue pages with next_cursor.", schema(json!({ "query": string_schema("Known identifier or short code terms; FTS requires every word prefix. Full questions and paraphrases may return no matches."), "repository_root": repository_root_schema(), "kind": kind_schema(), "path_prefix": string_schema("Optional selected-project-relative file or directory prefix"), "scope": scope_schema(), "detail": detail_schema(), "context_limit": context_limit_schema(), "cursor": cursor_schema(), "offset": offset_schema(), "limit": limit_schema() }), &["query"])),
         tool("outline", "List indexed symbols or documentation headings in one selected-project-relative file. Set repository_root to select a project for this call. The default top_level scope excludes local variables; pass scope=all for implementation detail. Optionally filter by kind. Continue with next_cursor to keep all pages on one index snapshot; offset is legacy compatibility only.", schema(json!({ "repository_root": repository_root_schema(), "file_path": string_schema("Selected-project-relative file path"), "kind": kind_schema(), "scope": scope_schema(), "cursor": cursor_schema(), "offset": offset_schema(), "limit": limit_schema() }), &["file_path"])),
-        tool("expand", "Return one symbol definition, a verified bounded definition-source excerpt, static callers, callees, references, and related tests from one selected project. Set repository_root to select a project for this call. When a user-installed supported LSP is available, include separately labeled semantic reference locations. Use a symbol id or add file_path to disambiguate.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name or exact symbol id"), "file_path": string_schema("Optional selected-project-relative disambiguator"), "limit": limit_schema() }), &["symbol"])),
+        tool("expand", "Return one symbol definition, a verified bounded definition-source excerpt, static callers, callees, references, and related tests from one selected project. Set repository_root to select a project for this call. When a user-installed supported LSP is available, include separately labeled semantic reference locations. Use a symbol id or add file_path to disambiguate.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name, Python Class.method or exact symbol id"), "file_path": string_schema("Optional selected-project-relative disambiguator"), "limit": limit_schema() }), &["symbol"])),
         tool("path", "Find the shortest bounded static calls path within one selected project. Set repository_root to select that project; static relationships are not merged across projects. Optional file paths disambiguate duplicate names. A missing path never claims runtime unreachability.", schema(json!({ "repository_root": repository_root_schema(), "from": string_schema("Source symbol name or exact id"), "from_file_path": string_schema("Optional selected-project-relative source disambiguator"), "to": string_schema("Target symbol name or exact id"), "to_file_path": string_schema("Optional selected-project-relative target disambiguator"), "limit": limit_schema() }), &["from", "to"])),
     ]
     .into_iter()
     .filter(|tool| tools.names().contains(&tool["name"].as_str().expect("tool definition name")))
+    .map(|mut tool| {
+        if root_required {
+            let schema = &mut tool["inputSchema"];
+            schema["required"].as_array_mut().expect("required array").push(json!("repository_root"));
+            schema["properties"]["repository_root"]["description"] = json!("Project root for this call. Use an absolute path to avoid server-working-directory ambiguity.");
+        }
+        tool
+    })
     .collect()
 }
 

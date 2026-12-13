@@ -22,6 +22,35 @@ use crate::types::{CodeEdge, CodeNode, Language, NodeKind, RustImplMembership, U
 // GraphStats
 // ---------------------------------------------------------------------------
 
+pub(crate) struct DefinitionSpan {
+    pub file_path: String,
+    pub name: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub columns: (u32, u32),
+}
+
+fn definition_span(row: &rusqlite::Row<'_>) -> rusqlite::Result<DefinitionSpan> {
+    Ok(DefinitionSpan {
+        file_path: row.get(0)?,
+        name: row.get(1)?,
+        start_line: row.get(2)?,
+        end_line: row.get(3)?,
+        columns: (row.get(4)?, row.get(5)?),
+    })
+}
+
+pub(crate) struct NamedCallLine {
+    pub path: String,
+    pub hash: String,
+    pub line: u32,
+    pub name: String,
+    pub owner: Option<String>,
+    pub start: u32,
+    pub end: u32,
+    pub is_test: bool,
+}
+
 /// Aggregate statistics about the stored graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphStats {
@@ -996,6 +1025,169 @@ impl GraphStore {
         }
     }
 
+    // Python decorators can produce an outer function node and another node
+    // for the inner function/method. They share the name, indentation and
+    // exact end position. Join their display spans before applying limits.
+    // Independent declarations, including overloads, end at different tokens.
+    const DISPLAY_GROUP: &'static str = "
+        GROUP BY file_path,name,start_column,end_line,end_column,
+            CASE WHEN language='python' AND type IN ('function','method')
+                THEN NULL ELSE id END";
+    const DISPLAY_ORDER: &'static str = "
+        ORDER BY file_path,MIN(start_line),start_column,MIN(id)";
+
+    /// Limit each indexed spelling separately, without hydrating symbol bodies.
+    pub(crate) fn named_definitions(
+        &self,
+        name: &str,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DefinitionSpan>> {
+        // Keep the indexed short-name lookup. An outer decorator node can
+        // lack the qualified name carried by its inner method. Match the
+        // displayed label after grouping their spans, before applying the cap.
+        let (bare, exact) = match name.rsplit_once('.') {
+            Some((_, bare)) => (bare, Some(name)),
+            None => (name, None),
+        };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT file_path,COALESCE(MAX(NULLIF(qualified_name,'')),name) AS display_name,
+                    MIN(start_line),end_line,start_column,end_column
+             FROM nodes WHERE name=?1 AND type NOT IN ('heading','endpoint')
+               AND (?2 IS NULL OR file_path=?2 OR substr(file_path,1,length(?2)+1)=?2||'/')
+             {} HAVING (?4 IS NULL OR display_name=?4) {} LIMIT ?3",
+            Self::DISPLAY_GROUP,
+            Self::DISPLAY_ORDER
+        ))?;
+        let rows = stmt.query_map(params![bare, prefix, limit as i64, exact], definition_span)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Lexical containment only. A nested function is not necessarily a method.
+    pub(crate) fn functions_in_python_class(
+        &self,
+        outer: &DefinitionSpan,
+        limit: usize,
+    ) -> Result<Vec<DefinitionSpan>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT file_path,name,MIN(start_line),end_line,start_column,end_column
+             FROM nodes WHERE file_path=?1 AND language='python' AND type IN ('function','method')
+               AND start_line>?2 AND end_line<=?3
+               AND EXISTS (SELECT 1 FROM nodes WHERE file_path=?1 AND language='python'
+                           AND type='class' AND start_line=?2 AND end_line=?3
+                           AND start_column=?4 AND end_column=?5)
+             {} {} LIMIT ?6",
+            Self::DISPLAY_GROUP,
+            Self::DISPLAY_ORDER
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                outer.file_path,
+                outer.start_line,
+                outer.end_line,
+                outer.columns.0,
+                outer.columns.1,
+                limit as i64
+            ],
+            definition_span,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Stable lexical search domain. Test association does not imply execution.
+    pub(crate) fn test_definitions(
+        &self,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DefinitionSpan>> {
+        // Paths are relative. The existing /tests/ marker misses helpers in
+        // a top-level tests/ directory. Include these in lexical lookup only,
+        // without changing graph test labels or requiring a reindex.
+        // Only offsets are needed. Do not hydrate documentation, bodies or impl owners.
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT file_path,name,MIN(start_line),end_line,start_column,end_column
+             FROM nodes WHERE (is_test=1 OR (language='python' AND file_path GLOB 'tests/*'))
+               AND type IN ('function','method')
+               AND (?1 IS NULL OR file_path=?1 OR substr(file_path,1,length(?1)+1)=?1||'/')
+             {} {} LIMIT ?2",
+            Self::DISPLAY_GROUP,
+            Self::DISPLAY_ORDER
+        ))?;
+        let rows = stmt.query_map(params![prefix, limit as i64], definition_span)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Collapse repeated target hypotheses for the same spelling and focus line.
+    /// SQLite reads the line prefix of the Python line:column metadata.
+    /// Other extractors may record only the start of a multiline expression.
+    /// A LEFT JOIN preserves calls in module scope and anonymous callbacks.
+    pub(crate) fn named_call_lines(
+        &self,
+        names: &[String],
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NamedCallLine>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.file_path, h.content_hash, c.focus, c.target_name,
+                    COALESCE(NULLIF(n.qualified_name,''),n.name), n.start_line, n.end_line, n.is_test
+             FROM (
+               SELECT file_path, COALESCE(NULLIF(CAST(json_extract(properties,'$.call_position') AS INTEGER),0),line) AS focus,
+                      target_name, source_id
+               FROM edges
+               WHERE type='calls' AND target_name IN (SELECT value FROM json_each(?1))
+                 AND (?2 IS NULL OR file_path=?2 OR substr(file_path,1,length(?2)+1)=?2||'/')
+               GROUP BY file_path,focus,target_name,source_id
+               ORDER BY file_path,focus,target_name,source_id LIMIT ?3
+             ) AS c
+             JOIN file_hashes AS h ON h.file_path=c.file_path
+             LEFT JOIN nodes AS n ON n.id=c.source_id AND n.file_path=c.file_path
+             ORDER BY c.file_path,c.focus,c.target_name,c.source_id",
+        )?;
+        let rows = stmt.query_map(
+            params![serde_json::to_string(names)?, prefix, limit as i64],
+            |row| {
+                Ok(NamedCallLine {
+                    path: row.get(0)?,
+                    hash: row.get(1)?,
+                    line: row.get(2)?,
+                    name: row.get(3)?,
+                    owner: row.get(4)?,
+                    start: row.get::<_, Option<u32>>(5)?.unwrap_or_default(),
+                    end: row.get::<_, Option<u32>>(6)?.unwrap_or_default(),
+                    is_test: row.get::<_, Option<bool>>(7)?.unwrap_or_default(),
+                })
+            },
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Candidate lines are inspected separately, never added to the BFS.
+    pub(crate) fn candidate_calls(
+        &self,
+        targets: &[String],
+        limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges AS e INDEXED BY idx_edges_target \
+             WHERE e.target_id IN (SELECT value FROM json_each(?1)) AND e.type = 'calls' \
+               AND (EXISTS (SELECT 1 FROM nodes WHERE id = e.source_id) \
+                    OR (e.source_id = 'file:' || e.file_path AND EXISTS \
+                        (SELECT 1 FROM file_hashes WHERE file_path = e.file_path))) \
+               AND json_extract(e.properties, '$.confidence') = 'heuristic' \
+             ORDER BY e.file_path, e.line, e.id LIMIT ?2",
+        )?;
+        let rows = stmt.query_and_then(
+            params![serde_json::to_string(targets)?, limit as i64],
+            row_to_code_edge,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     /// Get incoming edges to `node_id`, optionally filtered by edge type.
     pub fn get_in_edges(&self, node_id: &str, edge_type: Option<&str>) -> Result<Vec<CodeEdge>> {
         match edge_type {
@@ -1478,6 +1670,20 @@ impl GraphStore {
     // Queries — bulk
     // -------------------------------------------------------------------
 
+    /// Binding needs the same ordering, export flags and checked impl owners
+    /// as get_all_nodes, but never copies the source text into its index.
+    pub(crate) fn nodes_for_binding(&self) -> Result<Vec<CodeNode>> {
+        let _scope = self.read_scope()?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,type,name,qualified_name,file_path,start_line,end_line,
+                    start_column,end_column,language,NULL AS doc_comment,metadata,
+                    1 AS body_in_signature,NULL AS signature,rust_impl_owner_id
+             FROM nodes ORDER BY file_path,start_line,start_column,id",
+        )?;
+        let rows = stmt.query_and_then([], row_to_stored_node)?;
+        self.hydrate_nodes(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// Return every node in the graph.
     pub fn get_all_nodes(&self) -> Result<Vec<CodeNode>> {
         let _scope = self.read_scope()?;
@@ -1863,6 +2069,17 @@ mod tests {
         files.extend(files[..510].to_vec());
         files.push("missing-file".into());
         let as_json = |nodes: &[CodeNode]| serde_json::to_value(nodes).unwrap();
+        // The binding projection must only drop source payloads. In particular,
+        // all flags, duplicate-name alternatives and ordering survive the read.
+        let mut expected_binding = full.clone();
+        for node in &mut expected_binding {
+            node.body = None;
+            node.documentation = None;
+        }
+        assert_eq!(
+            as_json(&store.nodes_for_binding().unwrap()),
+            as_json(&expected_binding)
+        );
         assert_eq!(
             as_json(&store.get_nodes_by_ids(&ids).unwrap()),
             as_json(&full)

@@ -311,7 +311,7 @@ impl<'a> IndexingPipeline<'a> {
         // Keep existing nodes owned for the entire pass because `all_nodes`
         // borrows them while extracting edges for changed files.
         let existing_nodes = if incremental {
-            self.store.get_all_nodes()?
+            self.store.nodes_for_binding()?
         } else {
             Vec::new()
         };
@@ -421,21 +421,24 @@ impl<'a> IndexingPipeline<'a> {
                 let changed = files_indexed > 0 || !removed_paths.is_empty();
                 let mut relationships_rebound = 0usize;
                 if changed {
-                    let current_nodes = store.get_all_nodes()?;
+                    let current_nodes = store.nodes_for_binding()?;
+                    let current_node_refs = current_nodes.iter().collect::<Vec<_>>();
+                    let current_node_index = build_node_index(&current_node_refs);
                     // A full pass resolves call candidates before persistence.
                     // Only an incremental pass revisits unchanged callers after
                     // a target definition has been added, moved, or removed.
                     if incremental {
-                        relationships_rebound =
-                            self.rebind_static_targets(&changed_target_names, &current_nodes)?;
+                        relationships_rebound = self.rebind_static_targets(
+                            &changed_target_names,
+                            &current_nodes,
+                            &current_node_index,
+                        )?;
                     }
 
                     // Import resolution depends on both source paths and target
                     // symbols. Re-evaluate its derived relation set atomically.
                     store.delete_resolved_import_edges()?;
                     store.clear_all_unresolved_refs()?;
-                    let current_node_refs = current_nodes.iter().collect::<Vec<_>>();
-                    let current_node_index = build_node_index(&current_node_refs);
                     let mut nodes_by_file: HashMap<String, Vec<&CodeNode>> = HashMap::new();
                     for node in &current_nodes {
                         nodes_by_file
@@ -511,6 +514,7 @@ impl<'a> IndexingPipeline<'a> {
         &self,
         changed_names: &HashSet<String>,
         current_nodes: &[CodeNode],
+        node_index: &HashMap<String, Vec<&CodeNode>>,
     ) -> Result<usize> {
         if changed_names.is_empty() {
             return Ok(0);
@@ -522,8 +526,6 @@ impl<'a> IndexingPipeline<'a> {
             return Ok(0);
         }
 
-        let node_refs = current_nodes.iter().collect::<Vec<_>>();
-        let node_index = build_node_index(&node_refs);
         let mut candidate_groups: HashMap<String, Vec<CodeEdge>> = HashMap::new();
         let mut deleted = Vec::new();
         let mut inserted = Vec::new();
@@ -550,12 +552,12 @@ impl<'a> IndexingPipeline<'a> {
                     target_name,
                     &edge.file_path,
                     current_nodes,
-                    &node_index,
+                    node_index,
                 )
                 .map(|node| node.id.clone())
                 .unwrap_or_else(|| format!("unresolved:{target_name}"))
             } else {
-                resolve_target_id(target_name, &edge.file_path, &node_index)
+                resolve_target_id(target_name, &edge.file_path, node_index)
             };
             if target_id != edge.target {
                 deleted.push(edge.clone());
@@ -576,14 +578,14 @@ impl<'a> IndexingPipeline<'a> {
                 continue;
             };
             let candidates = if is_endpoint_candidate(template) {
-                let targets = callable_candidates(template, target_name, &node_index);
+                let targets = callable_candidates(template, target_name, node_index);
                 CandidateSet {
                     candidate_count: targets.len(),
                     targets,
                     resolution: Some("endpoint_handler_candidate"),
                 }
             } else {
-                call_candidates(template, target_name, &node_index)
+                call_candidates(template, target_name, node_index)
             };
             let replacements = if candidates.targets.is_empty() {
                 vec![unresolved_candidate_edge(
@@ -668,13 +670,21 @@ fn is_endpoint_candidate(edge: &CodeEdge) -> bool {
 }
 
 fn candidate_group_key(edge: &CodeEdge, target_name: &str) -> String {
+    // Do not merge two receiver calls or a bare and a member call on one line.
+    let position = edge
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("call_position"))
+        .map(String::as_str)
+        .unwrap_or("");
     format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\0{}\0{}\0{}\0{}\0{}",
         edge.source,
         edge.kind.as_str(),
         edge.file_path,
         edge.line,
-        target_name
+        target_name,
+        position
     )
 }
 
@@ -849,6 +859,24 @@ fn call_candidates<'a>(
                 "unresolved_receiver"
             }),
             candidate_count,
+        };
+    }
+    // A Python class attribute does not enter the module's lexical
+    // namespace. A bare copy(x), for example, may be a library import.
+    // Keep the spelling for rebinding instead of inventing a method edge.
+    if edge.file_path.ends_with(".py")
+        && (candidates.iter().all(|n| n.kind == NodeKind::Method)
+            || (candidates
+                .iter()
+                .any(|n| n.file_path == edge.file_path && n.kind == NodeKind::Method)
+                && !candidates
+                    .iter()
+                    .any(|n| n.file_path == edge.file_path && n.kind == NodeKind::Function)))
+    {
+        return CandidateSet {
+            targets: Vec::new(),
+            resolution: None,
+            candidate_count: 0,
         };
     }
     let same_file = candidates
@@ -1095,6 +1123,54 @@ class Calculator:
             serde_json::to_value(store.get_all_edges().unwrap()).unwrap(),
             edges
         );
+    }
+
+    #[test]
+    fn python_identifier_call_does_not_bind_to_an_instance_method() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("client.py"),
+            "from model import copy
+def run(x):
+    copy(x)
+    x.copy()
+",
+        )
+        .unwrap();
+        let target = root.path().join("model.py");
+        let store = GraphStore::from_connection(initialize_database(":memory:").unwrap());
+        let pipeline = IndexingPipeline::new(&store);
+        let options = IndexOptions {
+            root_dir: root.path().to_path_buf(),
+            incremental: true,
+        };
+        for source in [
+            "class Item:
+    def copy(self): pass
+",
+            "def copy(x): pass
+",
+            "class Item:
+    def copy(self): pass
+",
+        ] {
+            fs::write(&target, source).unwrap();
+            pipeline.index_directory(&options).unwrap();
+            let calls = store.get_all_edges().unwrap();
+            let at = |line| {
+                calls
+                    .iter()
+                    .find(|e| e.kind == EdgeKind::Calls && e.line == line)
+                    .unwrap()
+            };
+            if source.starts_with("class") {
+                assert_eq!(at(3).target, "unresolved:copy");
+                assert!(at(4).target.starts_with("method:"));
+                assert_eq!(at(4).metadata.as_ref().unwrap()["confidence"], "heuristic");
+            } else {
+                assert!(at(3).target.starts_with("function:"));
+            }
+        }
     }
 
     #[test]

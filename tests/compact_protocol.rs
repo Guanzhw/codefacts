@@ -553,6 +553,29 @@ fn compact_context_and_uncertain_edges_retain_their_own_anchors_and_evidence() {
 }
 
 #[test]
+fn same_file_ambiguity_only_recommends_an_exact_id() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let source = (0..50)
+        .map(|i| format!("mod m{i} {{ pub fn duplicate() {{}} }}\n"))
+        .collect::<String>();
+    // Repeated long IDs force compact output to trim the match list.
+    let file = format!("{}.rs", "module_".repeat(24));
+    fs::write(root.path().join(file), source).unwrap();
+    let mut mcp = Mcp::new(root.path(), &state.path().join("facts.sqlite"));
+    for format in ["full", "compact"] {
+        let response = body(&mcp.call("expand", json!({"format":format,"symbol":"duplicate"})));
+        assert_eq!(response["status"], "ambiguous");
+        let hint = response["message"].as_str().unwrap();
+        assert!(hint.contains("verbatim") && !hint.contains("file_path"));
+        if format == "compact" {
+            assert_eq!(response["truncated"], true);
+            assert_eq!(hint.matches("paged search").count(), 1);
+        }
+    }
+}
+
+#[test]
 fn ambiguous_candidates_also_obey_the_compact_budget() {
     let root = tempdir().unwrap();
     let state = tempdir().unwrap();

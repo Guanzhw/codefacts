@@ -350,6 +350,20 @@ fn impact(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
     if !fields.contains_key("affected") {
         return;
     }
+    if let Some(sites) = fields
+        .get_mut("review")
+        .and_then(|v| v.get_mut("sites"))
+        .and_then(Value::as_array_mut)
+    {
+        for site in sites {
+            let mut row = Map::new();
+            row.insert("at".into(), json!(locator(&site["evidence"], None)));
+            for key in ["confidence", "extractor"] {
+                row.insert(key.into(), site["evidence"][key].clone());
+            }
+            *site = Value::Object(row);
+        }
+    }
     let tests: HashSet<String> = fields["tests"]
         .as_array()
         .expect("impact tests")
@@ -580,10 +594,17 @@ mod tests {
                 facts.expand(selector, Some(file), Some(20)).unwrap()["status"],
                 "ok"
             );
-            assert_eq!(
-                facts.expand(qualified_name, Some(file), Some(20)).unwrap()["status"],
-                "not_found"
-            );
+            let qualified = facts.expand(qualified_name, Some(file), Some(20)).unwrap();
+            if file == "widget.py" {
+                assert_eq!(qualified["status"], "ok");
+                assert_eq!(qualified["definition"]["id"], canonical["id"]);
+                assert_eq!(
+                    facts.expand("Other.run", Some(file), Some(20)).unwrap()["status"],
+                    "not_found"
+                );
+            } else {
+                assert_eq!(qualified["status"], "not_found");
+            }
             assert_eq!(symbol_ref(canonical), canonical["id"].as_str().unwrap());
         }
     }
