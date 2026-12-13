@@ -1,5 +1,7 @@
 //! Direct native navigation commands using the same execution contract as MCP.
 
+mod coverage;
+
 use crate::lsp::LspMode;
 use crate::mcp::{self, ToolProfile};
 use crate::service::CodeFactsRegistry;
@@ -10,6 +12,10 @@ use std::path::PathBuf;
 const USAGE: &str = "Usage:
   codefacts mcp [--tools <default|all|explore>] [--root <repository>]
     [--state <sqlite-path>] [--lsp <auto|off>]
+  codefacts coverage --root <repo> --report <coverage.json> --seal
+  codefacts coverage --root <repo> --report <coverage.json> --expect <seal>
+    <file.py:line> ... [--limit <1..50>] [--offset <n>] [--filter <substring>]
+    List recorded contexts common to these lines. Requires an explicit CI artifact.
   codefacts map [options]
   codefacts search <identifier-or-terms> [options]
   codefacts outline <file> [options]
@@ -18,6 +24,13 @@ const USAGE: &str = "Usage:
   codefacts callees <symbol-or-id> [--file <file>] [options]
   codefacts expand <symbol-or-id> [--file <file>] [options]
   codefacts path <from-symbol> <to-symbol> [--from-file <file>] [--to-file <file>] [options]
+  codefacts tests <word> [word ...] [--list] [--path-prefix <path>] [--max-bytes <2000..32000>]
+    Read test scopes containing every word, including comments and embedded examples.
+  codefacts sites <name> [name ...] [--path-prefix <path>] [--max-bytes <2000..32000>]
+    Show indexed call candidates by bare name, source and owner. Verify receiver identity.
+  codefacts state <file.py> [field ...] [--max-bytes <2000..32000>]
+  codefacts defs <name> [name ...] [--path-prefix <path>] [--max-bytes <2000..32000>]
+    Read definitions by bare name or exact dotted label such as Client.send.
   codefacts explore [code-terms] [--path-prefix <path>] [--max-bytes <2000..32000>]
   codefacts explore --file <file> [--start-line <line>] [--end-line <line>]
   codefacts explore --reads '<JSON array of file_path/start_line/end_line ranges>'
@@ -47,8 +60,12 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> 
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if command == "coverage" {
+        return coverage::run(args);
+    }
     let tool = match command {
         "mcp" | "map" | "search" | "outline" | "expand" | "path" | "explore" | "impact" => command,
+        "sites" | "tests" | "defs" | "state" => "explore",
         "node" | "callers" | "callees" => "expand",
         _ => return Err(format!("unknown command '{command}'\n{USAGE}")),
     };
@@ -65,6 +82,15 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> 
         if matches!(argument, "--help" | "-h") {
             println!("{USAGE}");
             return Ok(());
+        }
+        if command == "tests" && argument == "--list" {
+            if fields
+                .insert("test_listing".into(), Value::Bool(true))
+                .is_some()
+            {
+                return Err("duplicate --list".into());
+            }
+            continue;
         }
         if !argument.starts_with('-') {
             positionals.push(argument.to_string());
@@ -95,7 +121,11 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> 
                     "--to-file" => "to_file_path".into(),
                     _ => flag.trim_start_matches("--").replace('-', "_"),
                 };
-                if !allowed_options(tool).contains(&key.as_str()) {
+                if !allowed_options(tool).contains(&key.as_str())
+                    || (command == "state" && key != "max_bytes")
+                    || (matches!(command, "sites" | "tests" | "defs")
+                        && !matches!(key.as_str(), "path_prefix" | "max_bytes"))
+                {
                     return Err(format!("{flag} is not supported by {command}"));
                 }
                 let value = value.to_str().ok_or("query option must be valid UTF-8")?;
@@ -133,6 +163,22 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> 
     match tool {
         "search" if !positionals.is_empty() => {
             fields.insert("query".into(), Value::from(positionals.join(" ")));
+        }
+        "explore" if command == "state" => {
+            let (path, names) = positionals
+                .split_first()
+                .ok_or("state requires a Python file")?;
+            fields.insert("file_path".into(), json!(path));
+            fields.insert("state_fields".into(), json!(names));
+        }
+        "explore" if command == "tests" => {
+            fields.insert("test_terms".into(), json!(positionals));
+        }
+        "explore" if command == "defs" => {
+            fields.insert("definition_names".into(), json!(positionals));
+        }
+        "explore" if command == "sites" => {
+            fields.insert("call_names".into(), json!(positionals));
         }
         "explore" => {
             if !positionals.is_empty() {

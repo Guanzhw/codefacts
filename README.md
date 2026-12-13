@@ -55,6 +55,9 @@ codefacts search CodeFacts --detail context --root /path/to/repository
 codefacts node CodeFacts --file src/service.rs --root /path/to/repository
 codefacts callers <symbol-or-id> --root /path/to/repository
 codefacts callees <symbol-or-id> --root /path/to/repository
+codefacts defs Client.send AsyncClient.send --path-prefix src --root /path/to/repository
+codefacts sites send send_async --path-prefix src --root /path/to/repository
+codefacts tests addfinalizer raise --path-prefix testing --root /path/to/repository
 codefacts explore "refresh graph" --root /path/to/repository
 codefacts explore --file src/service.rs --start-line 1 --end-line 80 --root /path/to/repository
 codefacts impact <symbol-or-id> --max-depth 3 --limit 20 --root /path/to/repository
@@ -79,7 +82,7 @@ available as a direct CLI command.
 
 | Tool | MCP profiles | Purpose |
 | --- | --- | --- |
-| `explore` | default, all, explore | Budgeted repository orientation, lexical task-to-source discovery and explicit source-range reads with verified hashes. |
+| `explore` | default, all, explore | Read definitions, candidate calls, test scopes, Python field operations and exact source ranges, or search for code terms within a byte budget. |
 | `expand` | default, all | One definition with a verified bounded source excerpt, plus callers, callees with explicit confidence, references, test-associated symbols, Markdown section text, and optional semantic references. |
 | `impact` | default, all | Bounded transitive static dependents, container members, shortest witness relationships and reachable test-associated symbols. |
 | `map` | all | Repository structure, explicit language file/symbol counts, deferred LSP-provider status, and bounded unresolved-reference evidence. |
@@ -94,7 +97,7 @@ calls as well as omitted from discovery.
 
 Every result is bounded, includes source/hash evidence, and refreshes the incremental index before answering. Symbols and relationships include source spans. Exact-fact and impact responses have a `freshness` object with the canonical `repository_root` and fact-store `generation`; exploration reports these in its text header. `freshness.status` is `partial` when a source file could not be read, parsed, extracted, or accepted because it exceeded the indexing limit; the accompanying `files_failed` and reason counters make that gap explicit. JSON modes return serialized JSON `TextContent` and an equivalent `structuredContent` object. Opt-in Markdown and exploration return one text body. A `no_static_path` result never claims that runtime execution is unreachable.
 
-All seven tools accept an optional `repository_root` project directory. It
+All seven tools accept a `repository_root` project directory. It
 selects (and, on first use, indexes) that project's independent SQLite
 fact store for the current call. A server started with `--root` uses that root
 when the field is omitted; a rootless server requires `repository_root` on
@@ -118,6 +121,11 @@ Its `max_bytes` is a total UTF-8 response budget from 2,000 through 32,000 bytes
 current disk content.
 Lexical matching can miss a paraphrased task; use concrete identifiers or paths.
 
+For Python methods, `expand` and `impact` accept the indexed qualified name
+(e.g. `HTTPAdapter.send`) as well as a bare name or an exact ID. Use
+`file_path` for duplicate owners or a scoped overload family. If several
+definitions remain, copy the desired ID from the matches.
+
 `impact` selects one confirmed symbol with `symbol` and optional `file_path`.
 It traverses incoming stored calls, references, inheritance, implementations
 and imports, plus outgoing stored members of containers. Every transition is
@@ -130,7 +138,31 @@ Use `explore` with `file_path` to read a reached file anchor. File membership
 is traversed only where the index stores that relationship.
 `tests` selects reached test-associated symbols from those same witnesses.
 The traversal flags distinguish exhaustion, depth, node and work cutoffs.
-Heuristic/unresolved bindings are excluded, and static extraction gaps or
+
+Optional `review.sites` lists additional direct call lines omitted by shortest-witness
+deduplication and, under `--lsp auto`, provider references matching a heuristic call.
+For Python calls, the name must match the exact UTF-16 range. Other
+languages match a file and line. Module-level calls may also be included.
+When at least one candidate matches the provider,
+up to eight further unresolved receiver lines with one indexed candidate may
+appear as `heuristic` after the matches. They can refer to unrelated external objects. Check the
+confidence on each site. A line can contain
+multiple receivers. A semantic match does not prove dispatch, and a missing
+match does not rule it out. These sites never seed traversal or test selection.
+The review uses its own `limit` and `truncated` flag. Check `review.semantic`
+for provider status and workspace omissions. Use `--lsp off` to prevent provider
+launches. When calls point only at Python overload declarations, the implementation
+can use their candidate lines after validating the overload family against source.
+For a Python method with heuristic callers but no direct review sites, a successful
+provider lookup may trigger one more lookup on a single direct base method.
+This requires a simple earlier class or an explicit relative sibling import.
+Check `review.contract` for the base definition and provider status. A
+`conditional` site refers to the base contract. Inspect the receiver and
+configuration to decide if this implementation could actually be selected.
+Aliases, multiple inheritance and possible shadowing can prevent this lookup.
+The updated Python call metadata triggers a one-time reindex of existing stores.
+
+The graph excludes heuristic and unresolved bindings, and static extraction gaps or
 runtime dispatch may omit dependencies. Go uses static Tree-sitter facts;
 unknown receivers retain heuristic confidence. Test association includes
 helpers in test files and does not imply a runnable test list.
@@ -546,7 +578,7 @@ individual SQLite files while a process is using them.
 `codefacts mcp` defaults to `--lsp auto`. It never installs or configures a
 language server. It detects supported user-installed commands on `PATH` and
 uses an isolated, bounded stdio session for semantic reference locations when
-`expand` selects a matching symbol. `map` reports deferred provider status
+`expand` selects a matching symbol or `impact` reviews candidate calls. `map` reports deferred provider status
 without launching a server; command detection and a successful reference query
 are separate outcomes. Use `--lsp off` to prevent LSP probes and child processes
 while retaining the static index and workflows.
@@ -635,6 +667,169 @@ Performance measurement is documented in [docs/PERFORMANCE.md](docs/PERFORMANCE.
 An evidence snapshot comparing the five workflows with CodeMapper on five local repositories is in [docs/CODEMAPPER-COMPARISON.md](docs/CODEMAPPER-COMPARISON.md).
 
 Out of scope for v1: editing, hooks, watchers, HTTP servers, dashboards, embeddings/vector search, model-based reranking, security scans, Git analytics, agent memory, natural-language Q&A, and automated context injection.
+
+## Focused source queries
+
+### Reviewing Python instance state
+
+To check how a field is set, used and cleared in one indexed Python file,
+`codefacts state src/cache.py entries pending` is equivalent to `explore`
+with `{"file_path":"src/cache.py","state_fields":["entries","pending"]}`.
+Omit field names in the CLI or supply `[]` in MCP to include all fields.
+The optional filter takes up to 12 case-sensitive ASCII identifiers of at
+most 128 bytes each. Only repository selection and `max_bytes` (2,000 to
+32,000, default 9,000) can accompany that file and selector.
+
+Each group uses the literal spelling `self.field`, including occurrences
+inside nested scopes. Rows give a one-based source line, zero-based UTF-8
+byte column of the field name, operation, lexical scope and an excerpt.
+`SET`, `UPDATE` and `DEL` include subscript targets. `DECL` is an annotation
+without a value. `CALL.pop` records a call expression and cannot prove
+mutation. `READ` includes access through another attribute. Direct
+`self.method()` calls are excluded. Same-named fields can belong to
+different instances or classes. Check aliases, callbacks, reachability and
+dynamic access in source. No graph edges are created.
+
+An empty result only describes this syntax in the selected file. A final
+`truncated` reports omitted rows. Filter by field, raise the response budget
+or read the cited lines to verify the complete statements. A clipped source
+excerpt ends with an ellipsis. Files with parse errors return an error.
+
+### Reading definitions by name
+
+`codefacts defs send send_async --path-prefix src` matches
+`explore` with `{"definition_names":["send","send_async"],"path_prefix":"src"}`.
+Use a bare name for all alternatives, or copy an exact dotted label from the
+directory. For example, `codefacts defs Client.send AsyncClient.send` matches
+`{"definition_names":["Client.send","AsyncClient.send"]}`. A dotted lookup
+keeps all matching definitions across files, including overloads. It does
+not resolve inheritance or aliases. If the index lacks an owner label, try
+the bare name. For a Python method whose decorators precede its indexed
+range, dotted lookup includes them in the body and marks their starting line.
+
+Supply one to eight case-sensitive names, each up to 128 bytes including dots.
+Each component must be an ASCII identifier (also permits `$`, no leading digit).
+Only repository selection, `path_prefix` and `max_bytes` (2,000–32,000)
+can accompany this selector.
+
+The directory reports indexed matches, locations shown and complete source
+blocks per name. Labels link qualified names and line ranges to numbered
+source with file hashes. Unique hits get space first in request order,
+then alternatives rotate across names. A count of `257+` signals the
+256-location cap for that name. For truncated results narrow the path or
+read cited ranges. Missing means no indexed code definition in scope.
+Matching a spelling does not establish dispatch.
+
+### Reviewing calls by spelling
+
+`codefacts sites send send_async --path-prefix src` runs the same query as
+`explore` with `{"call_names":["send","send_async"],"path_prefix":"src"}`.
+Pass one to eight bare ASCII identifiers, each at most 128 bytes. This mode
+accepts only `path_prefix`, `max_bytes` and the usual repository selection.
+It needs no language server and leaves the confirmed impact graph unchanged.
+
+Each file has a source hash. Each row groups one spelling at one line and indexed
+owner, even when several targets share the name. The owner label uses a qualified
+name where indexed. It identifies the enclosing symbol, not the target.
+The marked line is the Python
+name when recorded, otherwise the expression start. Indented context can show
+a guard or assertion. Common names use a denser view. Follow the cited range
+for multiline expressions, clipped text, or receiver setup. Narrow the path
+or names if the byte budget or 256-row cap truncates the list.
+
+These are syntactic candidates. Depending on the language the index may include
+constructors, macros or annotations, and miss aliases or dynamic dispatch.
+Check the receiver before inferring an effect. A test scope alone establishes
+neither execution nor an assertion about the call.
+
+### Reading tests that mention several terms
+
+For broad searches, `codefacts tests flag_value --list` or MCP `explore`
+with `{"test_terms":["flag_value"],"test_listing":true}` returns matching
+function names and line ranges grouped by source file. The listing defaults to 9000 bytes.
+Check the final counts for omitted matches and narrow the path or terms if
+needed. Read individual ranges to check assertions. The lexical matches
+include comments and strings and do not establish execution or coverage.
+
+
+`codefacts tests addfinalizer raise --path-prefix testing` runs the same query as
+`explore` with `{"test_terms":["addfinalizer","raise"],"path_prefix":"testing"}`.
+The terms may occur on different lines in the same indexed test-associated
+function or method. The response includes source ranges and, where they fit,
+numbered definitions. For example, a test that writes a program into a string
+can show both the generated input and the outer assertion in one result.
+
+Supply one to eight words of up to 128 ASCII letters, digits or underscores.
+Matching ignores ASCII case. A whole identifier or a single underscore-separated
+component counts. Comments, strings, helper definitions and local code all count.
+Inspect the assertion and how the test is run before inferring coverage. Python helpers under a root-level `tests/`
+directory are included even when their names do not start with `test_`. This
+lookup adds no inferred calls or impact edges.
+
+Only `test_listing`, `path_prefix`, `max_bytes` and repository selection can accompany this mode.
+It checks at most 8,192 definitions in file and source order and names the first
+unscanned definition by location if that limit is reached. Restrict the file or
+directory to search a later path. The byte budget separately limits how many
+matches and complete definitions appear. A missing result cannot exclude other
+tests, including anonymous cases or definitions outside the scanned range.
+
+For Python, the definition and test displays combine an indexed decorator
+wrapper and the underlying definition when their names, indentation, file
+and exact end positions agree. They keep the earlier source start. Separate
+method implementations, overloads and property accessors retain their own
+locations. If only the inner definition was indexed, check preceding lines
+for decorators. The stored symbols and graph edges remain unchanged.
+
+### Looking up recorded Python coverage (CLI only)
+
+If CI collected named contexts, `codefacts coverage` reads a local coverage.py
+JSON report with file-level contexts. It requires neither a Python runtime at
+query time nor an index. The default MCP profile is unchanged.
+
+In the trusted CI job, export the report from the same unchanged checkout that
+ran the tests. Use repository-relative paths and per-test contexts, for example
+pytest-cov's test contexts and `coverage json --show-contexts`. Keep the report
+and the following digest together in trusted artifact storage.
+
+```sh
+codefacts coverage --root . --report coverage.json --seal > coverage.sha
+```
+
+From the matching checkout, list the first eight nonempty labels that reached
+both lines, with per-line counts and source digests.
+
+```sh
+codefacts coverage --root . --report coverage.json --expect "$(cat coverage.sha)" \
+  src/events.py:47 src/adapter.py:91
+```
+
+Use 1–8 locations. A case-sensitive `--filter` narrows the intersection by
+substring. `--limit` accepts 1–50. Resume at `next_offset` with `--offset` and
+the same inputs. Full labels remain distinct, including phase suffixes.
+An empty name can be collection or setup work. A recorded line event can
+fall outside the executable statement set. A common label establishes neither
+call order nor which assertions detect a change. Inspect the test and run it
+against both versions to check the behavior. Unobserved code can still matter.
+
+The digest covers the report bytes, relative paths and contents of .py, .pyi,
+pyproject.toml, setup.cfg, pytest.ini, tox.ini and .coveragerc under the root.
+It skips .git, .venv, __pycache__, .tox, .nox, .codefacts and node_modules
+directories. Symlinks elsewhere, non-UTF-8 names and ambiguous paths are
+rejected. Use a clean, stable checkout. The digest detects subsequent changes
+in that scope. It cannot authenticate a report, identify prior changes, or
+account for dependencies, environment, other fixtures or concurrent writes.
+Never reseal a stale report to silence a mismatch. Reports can contain private
+test parameters. Treat labels as data. Limits are 192 MiB for a report,
+100,000 source files at most 16 MiB each and 512 MiB total, depth 64.
+Large reports may omit redundant function and class summaries. File-level
+contexts, executed and missing lines and meta.show_contexts are required.
+
+When several locations share no named contexts, the default unfiltered
+request can also return each location's complete nonempty label set.
+`per_line` reports whether the lists are complete or omitted. The cap is
+24 labels per line and 6,000 JSON bytes for their arrays combined. If
+omitted, look up individual lines. Explicit filters, limits and offsets apply
+only to the intersection and suppress this fallback.
 
 ## Upstream provenance
 

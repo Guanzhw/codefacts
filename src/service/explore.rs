@@ -3,6 +3,11 @@
 //! Retrieval is lexical candidate selection. Source excerpts remain attributable
 //! to current file hashes; ranking never changes relationship confidence.
 
+mod definitions;
+mod sites;
+mod state;
+mod test_scopes;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -39,9 +44,9 @@ pub struct ExploreRead {
     pub end_line: Option<u32>,
 }
 
-struct Source {
+pub(super) struct Source {
     hash: String,
-    text: String,
+    pub(super) text: String,
 }
 
 #[derive(Clone)]
@@ -397,7 +402,11 @@ impl CodeFacts {
         Ok(finish(output, budget))
     }
 
-    fn exploration_source(&self, path: &str, expected_hash: Option<&str>) -> Result<Source> {
+    pub(super) fn exploration_source(
+        &self,
+        path: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Source> {
         let canonical = self.root.join(path).canonicalize()?;
         if !canonical.starts_with(&self.root) {
             return Err(CodeFactsError::Other(
@@ -1068,26 +1077,32 @@ fn explicit_variable_container(node: &CodeNode, mentions: &HashSet<String>) -> b
 }
 
 fn owner_source(lines: &[&str], node: &CodeNode) -> Option<String> {
-    if node.start_line > node.end_line {
+    let columns = (node.kind != NodeKind::Heading).then_some((node.start_column, node.end_column));
+    source_span(lines, node.start_line, node.end_line, columns)
+}
+
+fn source_span(
+    lines: &[&str],
+    first: u32,
+    last: u32,
+    columns: Option<(u32, u32)>,
+) -> Option<String> {
+    if first > last {
         return None;
     }
-    let start = node.start_line.checked_sub(1)? as usize;
-    let owner_lines = lines.get(start..node.end_line as usize)?;
+    let start = first.checked_sub(1)? as usize;
+    let owner_lines = lines.get(start..last as usize)?;
     // Markdown headings are line-based owners; their extractor has no column spans.
-    if node.kind == NodeKind::Heading {
+    let Some((start_column, end_column)) = columns else {
         return Some(owner_lines.join("\n"));
-    }
+    };
     owner_lines
         .iter()
         .enumerate()
         .map(|(index, text)| {
-            let start = if index == 0 {
-                node.start_column as usize
-            } else {
-                0
-            };
+            let start = if index == 0 { start_column as usize } else { 0 };
             let end = if index + 1 == owner_lines.len() {
-                node.end_column as usize
+                end_column as usize
             } else {
                 text.len()
             };

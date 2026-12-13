@@ -114,7 +114,7 @@ impl CodeFacts {
                         json!({"freshness": freshness, "status": "not_found", "symbol": symbol, "message": "No indexed symbol matches this identifier."})
                     }
                     SymbolResolution::Ambiguous(matches) => {
-                        json!({"freshness": freshness, "status": "ambiguous", "symbol": symbol, "matches": matches, "message": "Use an exact symbol id or add file_path; CodeFacts does not guess."})
+                        json!({"freshness": freshness, "status": "ambiguous", "symbol": symbol, "matches": matches, "message": ambiguity_hint(&matches)})
                     }
                     SymbolResolution::One(_) => unreachable!(),
                 };
@@ -416,8 +416,12 @@ fn bounded_resolution_result(
         if let Some(matches) = result.get_mut("matches").and_then(Value::as_array_mut) {
             if matches.len() > 1 {
                 matches.pop();
-                result["truncated"] = json!(true);
-                result["message"] = json!("Candidate list truncated by response budget. Add file_path or use paged search to select an exact symbol id.");
+                if result["truncated"] != true {
+                    let hint = result["message"].as_str().expect("ambiguity hint");
+                    result["message"] =
+                        json!(format!("{hint} List truncated. Use paged search for IDs."));
+                    result["truncated"] = json!(true);
+                }
                 continue;
             }
         }

@@ -390,3 +390,92 @@ fn test_witnesses_follow_visible_test_pages_and_preserve_continuation_order() {
     assert!(text.contains("test_associations"));
     assert!(text.contains("only rank"));
 }
+
+#[test]
+fn scoped_python_overloads_require_one_verified_implementation() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let path = root.path().join("api.py");
+    let mut mcp = Mcp::new(root.path(), &state.path().join("db"));
+    let source = "import typing as t\nclass A:\n    @t.overload\n    def run(self, x: int): ...\n    @t.overload\n    def run(self, x: str): ...\n    def run(self, x): return x\n";
+    let scoped = json!({"symbol":"run","file_path":"api.py","format":"full"});
+    fs::write(&path, source).unwrap();
+    for tool in ["expand", "impact"] {
+        let result = body(&mcp.call(tool, scoped.clone()));
+        assert_eq!(result["definition"]["id"], "method:api.py:run:7");
+        let stub = body(&mcp.call(
+            tool,
+            json!({"symbol":"method:api.py:run:4","format":"full"}),
+        ));
+        assert_eq!(stub["definition"]["id"], "method:api.py:run:4");
+        assert_eq!(
+            body(&mcp.call(tool, json!({"symbol":"run","format":"full"})))["status"],
+            "ambiguous"
+        );
+    }
+    for invalid in [
+        source.replace("import typing as t", "import other as t"),
+        source.replace("class A:", "t = other\nclass A:"),
+        source.replace("class A:", "t.overload = other\nclass A:"),
+        source.replace("return x", "..."),
+        source.replace("x: int): ...", "x: int): return 1"),
+        source.replace("    def run(self, x):", "class B:\n    def run(self, x):"),
+        format!("{source}    def run(self, x): return 2\n"),
+    ] {
+        fs::write(&path, &invalid).unwrap();
+        assert_eq!(
+            body(&mcp.call("impact", scoped.clone()))["status"],
+            "ambiguous",
+            "{invalid}"
+        );
+    }
+    fs::write(&path, source).unwrap();
+    assert_eq!(
+        body(&mcp.call("impact", scoped))["definition"]["id"],
+        "method:api.py:run:7"
+    );
+}
+
+#[test]
+fn python_owner_lookup_never_guesses_across_files_or_shadowed_overloads() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let mut mcp = Mcp::new(root.path(), &state.path().join("db"));
+    let path = root.path().join("a.py");
+    let source = "from typing import (Any, overload,)\nclass A:\n    @overload\n    def run(self, x: int): ...\n    @overload\n    def run(self, x: str): ...\n    def run(self, x): return x\nclass B:\n    def run(self): pass\n";
+    fs::write(&path, source).unwrap();
+    fs::write(
+        root.path().join("other.py"),
+        "class A:\n    def run(self): pass\n",
+    )
+    .unwrap();
+    let scoped = json!({"symbol":"A.run","file_path":"a.py","format":"full"});
+    for tool in ["expand", "impact"] {
+        assert_eq!(
+            body(&mcp.call(tool, scoped.clone()))["definition"]["id"],
+            "method:a.py:run:7"
+        );
+        for (name, status) in [
+            ("A.run", "ambiguous"),
+            ("C.run", "not_found"),
+            ("run", "ambiguous"),
+            ("B.run", "ok"),
+        ] {
+            assert_eq!(
+                body(&mcp.call(tool, json!({"symbol":name,"format":"full"})))["status"],
+                status
+            );
+        }
+    }
+    for invalid in [
+        source.replace("Any, overload", "overload, Any as overload"),
+        source.replace("from typing", "from elsewhere"),
+        source.replace("class A:", "overload = another\nclass A:"),
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(
+            body(&mcp.call("impact", scoped.clone()))["status"],
+            "ambiguous"
+        );
+    }
+}

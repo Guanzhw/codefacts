@@ -189,6 +189,10 @@ fn profiles_control_catalog_and_calls_in_both_protocol_eras() {
             assert_eq!(responses[0]["result"]["ttlMs"], 0);
             assert_eq!(responses[0]["result"]["cacheScope"], "private");
             for tool in responses[0]["result"]["tools"].as_array().unwrap() {
+                assert!(tool["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("repository_root")));
                 assert_eq!(tool["annotations"]["readOnlyHint"], true);
                 assert_eq!(tool["annotations"]["destructiveHint"], false);
             }

@@ -1011,6 +1011,21 @@ fn extract_call_edges(
     {
         metadata.insert("call_form".to_string(), "member".to_string());
     }
+    // LSP columns count UTF-16 code units. Preserve the called name
+    // location, since the receiver can start on a different line.
+    if file_path.ends_with(".py") {
+        let point = name_capture.node.start_position();
+        let end = name_capture.node.start_byte();
+        // Avoid repeatedly decoding arbitrarily long generated lines.
+        if point.column <= 16 * 1024 {
+            if let Ok(prefix) = std::str::from_utf8(&source_bytes[end - point.column..end]) {
+                metadata.insert(
+                    "call_position".into(),
+                    format!("{}:{}", point.row + 1, prefix.encode_utf16().count()),
+                );
+            }
+        }
+    }
     let metadata = (!metadata.is_empty()).then_some(metadata);
 
     edges.push(CodeEdge {

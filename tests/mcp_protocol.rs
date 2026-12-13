@@ -116,6 +116,12 @@ fn all_profile_exposes_the_seven_source_backed_workflows() {
     let tools = responses[1]["result"]["tools"]
         .as_array()
         .expect("tool list");
+    for tool in tools {
+        assert!(!tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("repository_root")));
+    }
     assert_eq!(responses[1]["result"]["ttlMs"], 0);
     assert_eq!(responses[1]["result"]["cacheScope"], "private");
     let names = tools

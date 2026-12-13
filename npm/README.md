@@ -51,7 +51,8 @@ workflow.
 `--root` is a default project, not a limit on the MCP server. To inspect
 several local projects from one read-only server, start it without `--root` and
 pass an absolute `repository_root` argument to every enabled tool call. Each
-selected project gets its own external index. Exact-fact and impact results
+selected project gets its own index at `<repository_root>/.codefacts/index.sqlite`
+by default. The first refresh after upgrading to 0.5.0 reindexes existing stores once. Exact-fact and impact results
 report `freshness.repository_root`; exploration identifies its root in the text
 header.
 
@@ -80,14 +81,25 @@ It writes status only to stderr; MCP stdout remains reserved for JSON-RPC.
 npx --yes codefacts@latest node <symbol> --file <file> --root <repository>
 npx --yes codefacts@latest callers <symbol> --root <repository>
 npx --yes codefacts@latest callees <symbol> --root <repository>
+npx --yes codefacts@latest defs Client.send AsyncClient.send --path-prefix src
+npx --yes codefacts@latest sites send send_async --path-prefix src
+npx --yes codefacts@latest tests addfinalizer raise --list
+npx --yes codefacts@latest state src/cache.py entries
 npx --yes codefacts@latest explore <code-terms> --root <repository>
 npx --yes codefacts@latest impact <symbol> --max-depth 3 --root <repository>
 ```
 
-Direct queries default to the current directory, external index state and
-readable Markdown. Use `--format compact` or `--format full` for JSON;
-`explore` returns bounded text. Same-name symbols return disambiguation candidates;
-select an exact ID or add `--file`. Run `<command> --help` for options.
+Direct queries default to the current directory and readable Markdown.
+Use `--format compact` or `--format full` for JSON on structured workflows.
+`explore` and its `defs`, `sites`, `tests` and `state` views return bounded text.
+For ambiguous `expand` or `impact` requests, use `--file` to select a file
+or copy the exact ID to choose among matches in one file.
+
+`defs` accepts bare names and exact dotted labels. `sites` matches call
+spellings, `tests` searches words within test scopes, and `state` shows
+Python field operations. Check the source for receiver identity and assertions.
+The separate CLI command `coverage` queries a recorded coverage.py report
+with named contexts and a saved digest. See the [report workflow](https://github.com/Guanzhw/codefacts#looking-up-recorded-python-coverage-cli-only).
 
 ## Static evidence and optional language servers
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 — 2026-12-14
+
+- Read multiple definitions with `codefacts defs` or MCP `explore.definition_names`.
+  Use exact dotted names such as `Client.send` to filter same-named methods.
+  Results show source ranges, alternatives and truncation within the byte budget.
+- Find candidate calls by spelling with `sites`, inspect Python instance fields
+  with `state`, and list or read test functions matching several terms with
+  `tests`. These views are also available through `explore`. The default MCP
+  tool list stays the same.
+- Resolve supported Python overload families to their implementation. Review
+  additional call sites, optional language-server references and conditional
+  base-method matches in `impact`. Review sites never extend confirmed
+  traversal or test selection. Use `--lsp off` to skip provider launches.
+- Query recorded coverage.py contexts with the CLI-only `coverage` command.
+  It checks the report and source snapshot against a previously saved digest.
+- Rootless MCP servers now mark `repository_root` as required. Ambiguous
+  symbol lookups suggest an exact ID when a file path cannot disambiguate.
+- Extraction version 13 causes a one-time source reindex for existing stores
+  on the first refresh. Old snapshot cursors expire after that refresh.
+
 ## 0.4.1 — 2026-11-15
 
 - Store default indexes in `<repository_root>/.codefacts/index.sqlite` for CLI
