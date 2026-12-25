@@ -9,6 +9,7 @@ const USAGE = `CodeFacts ${PACKAGE_VERSION}
 
 Usage:
   codefacts --install
+  codefacts --licenses
   codefacts install
   codefacts mcp [--tools <default|all|explore>] [--root <repository>] [--state <external-sqlite-path>]
   codefacts node <symbol> [--file <file>] [--root <repository>]

@@ -45,7 +45,8 @@ impl Renderer {
             "freshness" => 1,
             "generation" => 2,
             "status" => 3,
-            _ => 4,
+            "review_page" => 4,
+            _ => 5,
         });
         for (name, value) in metadata {
             if let Value::String(text) = value {
@@ -71,9 +72,20 @@ impl Renderer {
             .iter()
             .filter(|(_, value)| is_child(value))
             .collect::<Vec<_>>();
+        // An ID is useful only with the declaration it names. Show the
+        // selection table before its call sites, then any weaker hints.
+        let groups = fields.get("status").and_then(Value::as_str) == Some("ambiguous")
+            && fields.contains_key("matches")
+            && (fields.contains_key("direct_calls") || fields.contains_key("conditional_calls"));
+        let priority = |name: &str| match name {
+            "matches" if groups => 0,
+            "direct_calls" if groups => 1,
+            "conditional_calls" if groups => 2,
+            _ => child_priority(name),
+        };
         children.sort_by(|(left, _), (right, _)| {
-            child_priority(left)
-                .cmp(&child_priority(right))
+            priority(left)
+                .cmp(&priority(right))
                 .then_with(|| left.cmp(right))
         });
         for (name, value) in children {
@@ -256,12 +268,16 @@ fn is_child(value: &Value) -> bool {
 fn child_priority(name: &str) -> u8 {
     match name {
         "definition" | "symbol" => 0,
-        "source" => 1,
-        "results" | "symbols" | "path" => 2,
+        "source" | "sites" => 1,
+        "results" | "symbols" | "path" | "review" => 2,
         "context_entries" => 4,
         "next" => 5,
         _ => 3,
     }
+}
+
+pub(super) fn literal(text: &str) -> String {
+    inline_value(&Value::from(text), false)
 }
 
 fn inline_value(value: &Value, table_cell: bool) -> String {
@@ -364,6 +380,31 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn show_the_exact_choices_before_rows_which_reference_them() {
+        let ids = ["method:svc.py:run:2", "method:svc.py:run:5"];
+        let mut page = json!({
+            "status":"ambiguous", "message":"Copy the chosen id",
+            "matches":[{"id":ids[0],"symbol":"A.run"},{"id":ids[1],"symbol":"B.run"}],
+            "direct_calls":{"sites":[{"target_id":ids[1],"within":"test_run @9","confidence":"semantic"}],"truncated":true},
+            "conditional_calls":{"sites":[{"target_id":ids[0],"confidence":"conditional"}]},
+        });
+        let txt = render(&page);
+        let pos = |needle: &str| txt.find(needle).unwrap();
+        assert!(pos("Copy the chosen id") < pos("## matches"));
+        assert!(pos("A.run") < pos("B.run"));
+        assert!(pos("B.run") < pos("## direct_calls"));
+        assert!(pos("test_run") < pos("## conditional_calls"));
+        for id in ids {
+            assert_eq!(txt.matches(id).count(), 2);
+        }
+        assert!(txt.contains("truncated: true"));
+        assert!(txt.contains("semantic") && txt.contains("conditional"));
+        page.as_object_mut().unwrap().remove("direct_calls");
+        let txt = render(&page);
+        assert!(txt.find("B.run").unwrap() < txt.find("## conditional_calls").unwrap());
+    }
 
     #[test]
     fn repeated_facts_share_flattened_columns_and_keep_row_order() {

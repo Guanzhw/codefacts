@@ -14,7 +14,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 
 use crate::db::converters::{row_to_code_edge, row_to_stored_node, StoredNode};
-use crate::db::schema::initialize_database;
+use crate::db::schema::{initialize_database, CREATE_EDGE_OCCURRENCE_INDEX, CREATE_FTS_TRIGGERS};
 use crate::error::Result;
 use crate::types::{CodeEdge, CodeNode, Language, NodeKind, RustImplMembership, UnresolvedRef};
 
@@ -38,6 +38,24 @@ fn definition_span(row: &rusqlite::Row<'_>) -> rusqlite::Result<DefinitionSpan> 
         end_line: row.get(3)?,
         columns: (row.get(4)?, row.get(5)?),
     })
+}
+
+/// Compact anchors for a file-impact hop. Do not hydrate complete symbols
+/// (signatures, documentation or bodies) for a reverse graph scan.
+#[derive(Debug)]
+pub(crate) struct GoCall {
+    pub source: String,
+    pub target: String,
+    pub file: String,
+    pub caller: String,
+    pub start: u32,
+    pub function: bool,
+    pub line: u32,
+    pub position: Option<String>,
+    pub binding: Option<String>,
+    pub target_file: String,
+    pub target_start: u32,
+    pub callee: String,
 }
 
 pub(crate) struct NamedCallLine {
@@ -152,9 +170,9 @@ ON CONFLICT(id) DO UPDATE SET
   rust_impl_owner_id = excluded.rust_impl_owner_id";
 
 const UPSERT_EDGE_SQL: &str = "\
-INSERT INTO edges (source_id, target_id, type, file_path, line, target_name, properties, location_in_columns)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
-ON CONFLICT(source_id, target_id, type, file_path, line) DO UPDATE SET
+INSERT INTO edges (source_id, target_id, type, file_path, line, target_name, properties, location_in_columns, call_position)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
+ON CONFLICT(source_id, target_id, type, file_path, line, call_position) DO UPDATE SET
   target_name = excluded.target_name,
   properties = excluded.properties,
   location_in_columns = excluded.location_in_columns";
@@ -171,15 +189,11 @@ DELETE FROM nodes WHERE file_path = ?1";
 
 const DELETE_EDGE_OCCURRENCE_SQL: &str = "\
 DELETE FROM edges WHERE source_id = ?1 AND target_id = ?2 AND type = ?3 \
-  AND file_path = ?4 AND line = ?5";
+  AND file_path = ?4 AND line = ?5 AND call_position = ?6";
 
 /// Stay below SQLite's conventional 999 bind-variable limit while looking up
 /// every source spelling affected by a large incremental refresh.
 const TARGET_NAME_QUERY_BATCH_SIZE: usize = 900;
-
-const ENSURE_EDGE_UNIQUE_INDEX_SQL: &str = "\
-CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_source_target_type_location \
-ON edges(source_id, target_id, type, file_path, line)";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -387,6 +401,50 @@ fn build_node_metadata(node: &CodeNode) -> String {
     serde_json::Value::Object(map).to_string()
 }
 
+/// Sort by the called token's (line, UTF-16 column), independently of
+/// insertion order. The receiver may start on a different line. Zero is
+/// unpositioned. Reserve -1 for unpositioned script member calls so
+/// same-line unresolved bare and member sites stay distinct on disk.
+fn call_position(edge: &CodeEdge) -> i64 {
+    if edge.kind != crate::types::EdgeKind::Calls {
+        return 0;
+    }
+    edge.metadata
+        .as_ref()
+        .and_then(|m| m.get("call_position"))
+        .and_then(|p| p.split_once(':'))
+        .and_then(|(line, col)| Some((line.parse::<i32>().ok()?, col.parse::<u32>().ok()?)))
+        .filter(|(line, _)| *line > 0)
+        .map_or_else(
+            || {
+                if edge.metadata.as_ref().is_some_and(|m| {
+                    m.get("script_unpositioned_member")
+                        .is_some_and(|v| v == "true")
+                        && m.get("call_form").is_some_and(|v| v == "member")
+                }) {
+                    -1
+                } else {
+                    0
+                }
+            },
+            |(line, col)| (i64::from(line) << 32) | i64::from(col),
+        )
+}
+
+fn write_edge(stmt: &mut rusqlite::Statement<'_>, edge: &CodeEdge) -> rusqlite::Result<()> {
+    stmt.execute(params![
+        edge.source,
+        edge.target,
+        edge.kind.as_str(),
+        edge.file_path,
+        edge.line,
+        edge.target_name,
+        build_edge_properties(edge),
+        call_position(edge),
+    ])?;
+    Ok(())
+}
+
 /// Build the properties JSON for an edge row.
 fn build_edge_properties(edge: &CodeEdge) -> String {
     let mut map = serde_json::Map::new();
@@ -417,14 +475,29 @@ fn build_edge_properties(edge: &CodeEdge) -> String {
 /// assert_eq!(split_identifier("MAX_RETRY_COUNT"), "MAX_RETRY_COUNT max retry count");
 /// ```
 pub fn split_identifier(name: &str) -> String {
-    let words = split_identifier_words(name);
-    if words.len() <= 1 {
-        // Single word or empty — no splitting needed, original is sufficient
-        return name.to_string();
-    }
+    let mut out = String::with_capacity(name.len());
+    append_identifier(&mut out, name);
+    out
+}
 
-    let lowered: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-    format!("{} {}", name, lowered.join(" "))
+/// Append the spelling once, expanding only names with multiple words.
+/// Short single-word tokens dominate source recall, so borrow their spans.
+pub(super) fn append_identifier(out: &mut String, name: &str) {
+    out.push_str(name);
+    let mut words = identifier_words(name);
+    let (Some(first), Some(second)) = (words.next(), words.next()) else {
+        return;
+    };
+    for word in [first, second].into_iter().chain(words) {
+        out.push(' ');
+        if word.is_ascii() {
+            let begin = out.len();
+            out.push_str(word);
+            out[begin..].make_ascii_lowercase();
+        } else {
+            out.push_str(&word.to_lowercase());
+        }
+    }
 }
 
 /// Build the name_tokens value for FTS5, combining name and qualified_name.
@@ -450,46 +523,32 @@ fn build_name_tokens(name: &str, qualified_name: Option<&str>) -> String {
 /// - Underscores: `foo_bar` → ["foo", "bar"]
 /// - camelCase boundaries: `fooBar` → ["foo", "Bar"]
 /// - PascalCase → consecutive uppercase: `XMLParser` → ["XML", "Parser"]
-fn split_identifier_words(name: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-
-    let chars: Vec<char> = name.chars().collect();
-    let len = chars.len();
-
-    for i in 0..len {
-        let ch = chars[i];
-
-        if ch == '_' || ch == '-' || ch == '.' {
-            // Separator — flush current word
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-
-        if ch.is_uppercase() {
-            if !current.is_empty() {
-                let prev_lower = chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit();
-                let next_lower = i + 1 < len && chars[i + 1].is_lowercase();
-
-                // Split when transitioning from lowercase to uppercase (camelCase)
-                // or when an uppercase run ends (XMLParser → XML | Parser)
-                if prev_lower || (current.len() > 1 && next_lower) {
-                    words.push(std::mem::take(&mut current));
+fn identifier_words(name: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    let mut chars = name.char_indices().peekable();
+    let mut prev_lower = false;
+    std::iter::from_fn(move || {
+        while let Some((i, ch)) = chars.next() {
+            // Preserve the existing acronym rule: length is measured in
+            // bytes and the number boundary applies only to ASCII digits.
+            let delimiter = matches!(ch, '_' | '-' | '.');
+            let boundary = ch.is_uppercase()
+                && i > start
+                && (prev_lower
+                    || (i - start > 1 && chars.peek().is_some_and(|(_, n)| n.is_lowercase())));
+            prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+            if delimiter || boundary {
+                let word = &name[start..i];
+                start = if delimiter { i + 1 } else { i };
+                if !word.is_empty() {
+                    return Some(word);
                 }
             }
-            current.push(ch);
-        } else {
-            current.push(ch);
         }
-    }
-
-    if !current.is_empty() {
-        words.push(current);
-    }
-
-    words
+        let tail = &name[start..];
+        start = name.len();
+        (!tail.is_empty()).then_some(tail)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -652,9 +711,8 @@ impl GraphStore {
     /// return a ready-to-use store.
     pub fn new(db_path: &str) -> Result<Self> {
         let conn = initialize_database(db_path)?;
-        // Ensure the unique index on edges exists so upsert works correctly.
-        conn.execute_batch(ENSURE_EDGE_UNIQUE_INDEX_SQL)?;
-        Ok(Self::from_connection(conn))
+        // initialize_database already verifies or creates the occurrence index.
+        Ok(Self::initialized(conn))
     }
 
     /// Wrap an already-open connection. Useful in tests where the caller
@@ -663,7 +721,14 @@ impl GraphStore {
         // Best-effort: add the unique edge index.  If the schema hasn't
         // been applied yet this will silently fail, but it's the caller's
         // responsibility to ensure the schema is present.
-        let _ = conn.execute_batch(ENSURE_EDGE_UNIQUE_INDEX_SQL);
+        let _ = conn.execute_batch(CREATE_EDGE_OCCURRENCE_INDEX);
+        Self::initialized(conn)
+    }
+
+    fn initialized(conn: Connection) -> Self {
+        // Keep the small set of SQL templates shared by refresh, impact
+        // and expansion resident even when requests alternate.
+        conn.set_prepared_statement_cache_capacity(48);
         Self {
             conn,
             impl_read: RefCell::new(None),
@@ -698,17 +763,68 @@ impl GraphStore {
         }
     }
 
+    /// On a new large index a single FTS5 rebuild avoids many tiny text
+    /// segments. DDL, graph rows, generation and FTS contents must commit
+    /// together. Never disable triggers on a partial or foreign index, or
+    /// inside a caller-owned transaction which could swallow an error.
+    pub(crate) fn with_index_transaction<T>(
+        &self,
+        bulk: bool,
+        operation: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        if !bulk || !self.conn.is_autocommit() {
+            return self.with_transaction(operation);
+        }
+        self.with_transaction(|store| {
+            if store.generation()? != 0
+                || store.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM nodes) OR EXISTS(SELECT 1 FROM file_hashes)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
+                || !store.standard_node_triggers()?
+            {
+                return operation(store);
+            }
+            store.conn.execute_batch(
+                "DROP TRIGGER main.nodes_ai;
+                DROP TRIGGER main.nodes_ad; DROP TRIGGER main.nodes_au;",
+            )?;
+            let result = operation(store)?;
+            store
+                .conn
+                .execute_batch("INSERT INTO fts_nodes(fts_nodes) VALUES('rebuild')")?;
+            for trigger in CREATE_FTS_TRIGGERS {
+                store.conn.execute_batch(trigger)?;
+            }
+            Ok(result)
+        })
+    }
+
+    fn standard_node_triggers(&self) -> Result<bool> {
+        let mut query = self.conn.prepare(
+            "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND tbl_name='nodes'",
+        )?;
+        let triggers = query
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // SQLite omits IF NOT EXISTS in the stored definition.
+        Ok(triggers.len() == CREATE_FTS_TRIGGERS.len()
+            && CREATE_FTS_TRIGGERS
+                .iter()
+                .all(|sql| triggers.contains(&sql.replacen(" IF NOT EXISTS", "", 1))))
+    }
+
     // -------------------------------------------------------------------
     // Index identity and migration state
     // -------------------------------------------------------------------
 
     /// Return the monotonically increasing generation for this fact snapshot.
     pub fn generation(&self) -> Result<i64> {
-        let value: String = self.conn.query_row(
-            "SELECT value FROM index_metadata WHERE key = 'generation'",
-            [],
-            |row| row.get::<_, String>(0),
-        )?;
+        let value: String = self
+            .conn
+            .prepare_cached("SELECT value FROM index_metadata WHERE key = 'generation'")?
+            .query_row([], |row| row.get::<_, String>(0))?;
         value.parse().map_err(|_| {
             crate::error::CodeFactsError::Other("stored index generation is invalid".into())
         })
@@ -726,14 +842,47 @@ impl GraphStore {
         self.generation()
     }
 
+    /// Capture the fence before reading any paths, hashes or declarations.
+    pub(crate) fn incremental_generation(&self) -> Result<Option<i64>> {
+        let value = self
+            .conn
+            .prepare_cached(
+                "SELECT g.value FROM index_metadata g
+             WHERE g.key='generation' AND EXISTS (
+                 SELECT 1 FROM index_metadata WHERE key='full_reindex_required' AND value='0')",
+            )?
+            .query_row([], |r| r.get::<_, String>(0))
+            .optional()?;
+        value
+            .map(|v| {
+                v.parse().map_err(|_| {
+                    crate::error::CodeFactsError::Other("stored index generation is invalid".into())
+                })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn imports_complete_at(&self, generation: i64) -> Result<bool> {
+        Ok(self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM index_metadata WHERE key='imports_complete_at' AND value=?1)"
+        )?.query_row([generation.to_string()], |r| r.get(0))?)
+    }
+
+    pub(crate) fn mark_imports_complete(&self, generation: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO index_metadata(key,value) VALUES ('imports_complete_at',?1)",
+            [generation.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Whether a schema migration requires source facts to be rebuilt before
     /// serving a complete snapshot.
     pub fn full_reindex_required(&self) -> Result<bool> {
-        let value: String = self.conn.query_row(
-            "SELECT value FROM index_metadata WHERE key = 'full_reindex_required'",
-            [],
-            |row| row.get(0),
-        )?;
+        let value: String = self
+            .conn
+            .prepare_cached("SELECT value FROM index_metadata WHERE key = 'full_reindex_required'")?
+            .query_row([], |row| row.get(0))?;
         Ok(value == "1")
     }
 
@@ -758,15 +907,7 @@ impl GraphStore {
     /// Insert or update a single code edge.
     pub fn upsert_edge(&self, edge: &CodeEdge) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(UPSERT_EDGE_SQL)?;
-        stmt.execute(params![
-            edge.source,
-            edge.target,
-            edge.kind.as_str(),
-            edge.file_path,
-            edge.line,
-            edge.target_name,
-            build_edge_properties(edge),
-        ])?;
+        write_edge(&mut stmt, edge)?;
         Ok(())
     }
 
@@ -821,15 +962,7 @@ impl GraphStore {
         self.with_transaction(|store| {
             let mut stmt = store.conn.prepare_cached(UPSERT_EDGE_SQL)?;
             for edge in edges {
-                stmt.execute(params![
-                    edge.source,
-                    edge.target,
-                    edge.kind.as_str(),
-                    edge.file_path,
-                    edge.line,
-                    edge.target_name,
-                    build_edge_properties(edge),
-                ])?;
+                write_edge(&mut stmt, edge)?;
             }
             Ok(())
         })
@@ -859,15 +992,7 @@ impl GraphStore {
             store.upsert_nodes(nodes)?;
             let mut ins_edge = store.conn.prepare_cached(UPSERT_EDGE_SQL)?;
             for edge in edges {
-                ins_edge.execute(params![
-                    edge.source,
-                    edge.target,
-                    edge.kind.as_str(),
-                    edge.file_path,
-                    edge.line,
-                    edge.target_name,
-                    build_edge_properties(edge),
-                ])?;
+                write_edge(&mut ins_edge, edge)?;
             }
             Ok(())
         })
@@ -961,6 +1086,79 @@ impl GraphStore {
         Ok(nodes)
     }
 
+    /// Lightweight callable declarations for a bounded source outline.
+    /// Limit before hydrating documentation, signatures or bodies.
+    pub(crate) fn call_outline_endpoints(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CodeNode>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,type,name,qualified_name,file_path,start_line,end_line,start_column,end_column,
+                    language,NULL AS doc_comment,NULL AS metadata,0 AS body_in_signature,
+                    NULL AS rust_impl_owner_id FROM nodes
+             WHERE name=?1 AND type IN ('function','method')
+               AND language IN ('python','typescript','javascript','tsx','jsx')
+               AND (?2 IS NULL OR file_path=?2 OR substr(file_path,1,length(?2)+1)=?2||'/')
+             ORDER BY file_path,start_line,start_column,id LIMIT ?3",
+        )?;
+        let rows = stmt.query_and_then(params![name, scope, limit as i64], row_to_stored_node)?;
+        rows.map(|r| r.map(|x| x.node).map_err(Into::into))
+            .collect()
+    }
+
+    /// Fetch one level of potential invocation sites. Candidate targets
+    /// guide excerpt selection only. Never merge these into a static walk.
+    pub(crate) fn call_outline_sites(
+        &self,
+        sources: &[String],
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges e INDEXED BY idx_edges_source_type
+             CROSS JOIN nodes n ON n.id=e.source_id AND n.file_path=e.file_path
+             CROSS JOIN nodes t ON t.id=e.target_id
+             WHERE e.source_id IN (SELECT value FROM json_each(?1))
+               AND e.type='calls' AND e.source_id!=e.target_id AND e.call_position>0
+               AND e.line BETWEEN n.start_line AND n.end_line AND e.target_name=t.name
+               AND t.type IN ('method','function')
+               AND ((n.language='python' AND t.language='python')
+                     OR (n.language IN ('javascript','typescript','tsx','jsx')
+                         AND t.language IN ('javascript','typescript','tsx','jsx')))
+               AND (?2 IS NULL OR t.file_path=?2 OR substr(t.file_path,1,length(?2)+1)=?2||'/')
+               AND json_extract(e.properties,'$.call_scope') IS NULL
+               AND (json_extract(e.properties,'$.confidence') IS NULL OR
+                   (json_extract(e.properties,'$.confidence')='heuristic'
+                    AND (json_extract(e.properties,'$.call_form')='member'
+                         OR (t.type='function' AND json_extract(e.properties,'$.ts_required_target')=t.id
+                            AND json_extract(e.properties,'$.ts_destructured')=t.file_path))))
+               AND EXISTS(SELECT 1 FROM file_hashes h WHERE h.file_path=e.file_path)
+               AND EXISTS(SELECT 1 FROM file_hashes h WHERE h.file_path=t.file_path)
+             ORDER BY e.source_id,e.id LIMIT ?3",
+        )?;
+        let rows = stmt.query_and_then(
+            params![serde_json::to_string(sources)?, scope, limit as i64],
+            row_to_code_edge,
+        )?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Only declaration coordinates are needed for a source review.
+    /// Do not materialize an unbounded file of symbol bodies here.
+    pub(crate) fn script_methods(&self, file_path: &str, limit: usize) -> Result<Vec<CodeNode>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,type,name,qualified_name,file_path,start_line,end_line,start_column,end_column,
+                    language,NULL AS doc_comment,NULL AS metadata,0 AS body_in_signature,
+                    NULL AS rust_impl_owner_id FROM nodes WHERE file_path=?1 AND type='method'
+             ORDER BY start_line,start_column,id LIMIT ?2",
+        )?;
+        let rows = stmt.query_and_then(params![file_path, limit as i64], row_to_stored_node)?;
+        rows.map(|r| r.map(|x| x.node).map_err(Into::into))
+            .collect()
+    }
+
     /// Get every node whose `file_path` matches.
     pub fn get_nodes_by_file(&self, file_path: &str) -> Result<Vec<CodeNode>> {
         let _scope = self.read_scope()?;
@@ -971,6 +1169,38 @@ impl GraphStore {
         let rows = stmt.query_and_then(params![file_path], row_to_stored_node)?;
         let pending = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         self.hydrate_nodes(pending)
+    }
+
+    /// Candidate files only. Every registration is parsed again on verified
+    /// source. Filtering the call index avoids opening unrelated Python files.
+    pub(crate) fn python_include_files(
+        &self,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut stmt=self.conn.prepare_cached(
+           "SELECT DISTINCT file_path FROM edges WHERE type='calls' AND target_name='include_router'
+              AND file_path LIKE '%.py' AND (?1 IS NULL OR file_path=?1 OR substr(file_path,1,length(?1)+1)=?1||'/')
+              ORDER BY file_path LIMIT ?2")?;
+        let rows = stmt.query_map(params![prefix, limit as i64], |row| row.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Read only candidate file paths and their indexed hashes. The route
+    /// view rechecks the decorator, binding and prefix on verified source.
+    pub(crate) fn python_route_files(
+        &self,
+        name: &str,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt=self.conn.prepare_cached("SELECT DISTINCT n.file_path,h.content_hash FROM nodes n JOIN file_hashes h ON n.file_path=h.file_path WHERE n.name=?1 AND n.type='endpoint' AND n.language='python' AND (?2 IS NULL OR n.file_path=?2 OR substr(n.file_path,1,length(?2)+1)=?2||'/') ORDER BY n.file_path LIMIT ?3")?;
+        let rows = stmt.query_map(params![name, prefix, limit as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     /// Get every node whose `name` matches.
@@ -1007,7 +1237,7 @@ impl GraphStore {
             Some(t) => {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT * FROM edges WHERE source_id = ?1 AND type = ?2 \
-                         ORDER BY target_id, type, file_path, line, id",
+                         ORDER BY target_id, type, file_path, line, call_position, id",
                 )?;
                 let rows = stmt.query_and_then(params![node_id, t], row_to_code_edge)?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1016,7 +1246,7 @@ impl GraphStore {
             None => {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT * FROM edges WHERE source_id = ?1 \
-                         ORDER BY target_id, type, file_path, line, id",
+                         ORDER BY target_id, type, file_path, line, call_position, id",
                 )?;
                 let rows = stmt.query_and_then(params![node_id], row_to_code_edge)?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1165,11 +1395,488 @@ impl GraphStore {
             .map_err(Into::into)
     }
 
+    /// Pick documents for LSP didOpen only. Heuristic callers may help the
+    /// provider, but never acquire a confirmed relationship through this query.
+    pub(crate) fn semantic_workspace_files(
+        &self,
+        node: &CodeNode,
+        languages: &[Language],
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        // Include the enclosing type's parents and implementations for a
+        // method. Keep lookups anchored to indexed IDs; never scan by spelling.
+        let mut stmt = self.conn.prepare_cached(
+            "WITH anchors(id) AS (
+                 SELECT ?1 UNION ALL
+                 SELECT source_id FROM edges INDEXED BY idx_edges_target
+                 WHERE target_id=?1 AND type='contains'
+             ), neighbors(path, priority, is_test) AS (
+                 SELECT e.file_path,
+                        CASE WHEN e.target_id=?1 AND e.type='calls' THEN
+                                 CASE WHEN json_extract(e.properties,'$.confidence')='heuristic'
+                                      THEN 1 ELSE 0 END
+                             WHEN e.target_id=?1 THEN 2 ELSE 3 END,
+                        COALESCE(n.is_test, 0)
+                 FROM edges e INDEXED BY idx_edges_target
+                 LEFT JOIN nodes n ON n.id=e.source_id
+                 WHERE e.target_id IN (SELECT id FROM anchors)
+                   AND e.type IN ('calls','references','imports','extends','implements')
+                 UNION ALL
+                 SELECT n.file_path, CASE WHEN e.type IN ('extends','implements') THEN 3 ELSE 4 END,
+                        n.is_test
+                 FROM edges e INDEXED BY idx_edges_source_type
+                 JOIN nodes n ON n.id=e.target_id
+                 WHERE e.source_id IN (SELECT id FROM anchors UNION ALL SELECT 'file:'||?2)
+                   AND e.type IN ('calls','references','imports','extends','implements')
+             )
+             SELECT path FROM neighbors
+             JOIN file_hashes h ON h.file_path=path
+             WHERE path<>?2 AND h.language IN (SELECT value FROM json_each(?3))
+             GROUP BY path ORDER BY MIN(priority), MAX(is_test) DESC, path LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                node.id,
+                node.file_path,
+                serde_json::to_string(languages)?,
+                limit as i64
+            ],
+            |row| row.get(0),
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// A top-level call or an anonymous callback can have a file as its
+    /// stored source. Return only direct, confirmed calls from that same
+    /// indexed file. A file is not a symbol to visit in the impact graph.
+    pub(crate) fn confirmed_file_calls(
+        &self,
+        target: &str,
+        limit: usize,
+        offset: usize,
+        constructions: bool,
+    ) -> Result<Vec<CodeEdge>> {
+        if constructions {
+            return self.construction_sites(target, limit, offset, true);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges AS e INDEXED BY idx_edges_target \
+             WHERE e.target_id = ?1 AND e.type = 'calls' AND e.line > 0 \
+               AND e.source_id = 'file:' || e.file_path \
+               AND COALESCE(json_extract(e.properties, '$.confidence'), 'static') = 'static' \
+               AND EXISTS (SELECT 1 FROM file_hashes WHERE file_path = e.file_path) \
+             ORDER BY e.file_path, e.line, e.call_position, e.id LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_and_then(
+            params![target, limit as i64, offset as i64],
+            row_to_code_edge,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Keep both production and test examples reachable on a page of
+    /// construction sites. Rank one token per line first. The path category
+    /// only affects order, never evidence, graph membership or test status.
+    /// Sort lightweight IDs, then read the payload for the requested page.
+    pub(crate) fn construction_sites(
+        &self,
+        target: &str,
+        limit: usize,
+        offset: usize,
+        files_only: bool,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "WITH tokens AS (
+                SELECT e.id, e.file_path, e.line, e.call_position,
+                    (('/' || e.file_path) GLOB '*/__tests__/*' OR ('/' || e.file_path) GLOB '*/test/*'
+                     OR ('/' || e.file_path) GLOB '*/tests/*' OR e.file_path GLOB '*.test.*'
+                     OR e.file_path GLOB '*.spec.*') AS test,
+                    ROW_NUMBER() OVER (PARTITION BY e.file_path, e.line ORDER BY e.call_position, e.id) AS occurrence
+                FROM edges AS e INDEXED BY idx_edges_target
+                WHERE e.target_id = ?1 AND e.type = 'calls' AND e.line > 0
+                  AND COALESCE(json_extract(e.properties, '$.confidence'), 'static') = 'static'
+                  AND EXISTS (SELECT 1 FROM file_hashes WHERE file_path = e.file_path)
+                  AND (e.source_id = 'file:' || e.file_path OR (NOT ?4 AND EXISTS
+                    (SELECT 1 FROM nodes WHERE id = e.source_id AND file_path = e.file_path)))
+             ), ranked AS (
+                SELECT id, test, ROW_NUMBER() OVER (PARTITION BY test ORDER BY
+                    occurrence, file_path, line, call_position, id) AS slot FROM tokens
+             ), page AS (
+                SELECT * FROM ranked ORDER BY slot, test LIMIT ?2 OFFSET ?3
+             )
+             SELECT e.* FROM page JOIN edges e ON e.id = page.id ORDER BY page.slot, page.test"
+        )?;
+        let rows = stmt.query_and_then(
+            params![target, limit as i64, offset as i64, files_only],
+            row_to_code_edge,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Return only direct static sites with a live source. The caller already
+    /// resolved the declaration in this read snapshot. Do not infer neighbors.
+    /// Seed the reverse traversal with all functions and methods in the
+    /// selected files. Later layers follow exact symbol IDs only. Keep
+    /// uninvoked function literals and package initializers out of the graph.
+    pub(crate) fn go_incoming_calls(
+        &self,
+        files: &[&str],
+        symbols: &[&str],
+        limit: usize,
+    ) -> Result<Vec<GoCall>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT a.id,b.id,a.file_path,a.name,a.start_line,a.type='function',
+                    COALESCE(NULLIF(e.call_position >> 32,0),e.line),
+                    json_extract(e.properties,'$.call_position'),
+                    json_extract(e.properties,'$.receiver_hint'),
+                    b.file_path,b.start_line,b.name
+             FROM edges AS e INDEXED BY idx_edges_target
+             CROSS JOIN nodes AS a ON a.id=e.source_id
+             CROSS JOIN nodes AS b ON b.id=e.target_id
+             WHERE e.target_id IN (
+                   SELECT id FROM nodes WHERE file_path IN (SELECT value FROM json_each(?1))
+                          AND language='go' AND type IN ('function','method')
+                   UNION ALL SELECT value FROM json_each(?2))
+               AND e.type='calls' AND a.id!=b.id AND a.language='go' AND b.language='go'
+               AND a.type IN ('function','method') AND b.type IN ('function','method')
+               AND a.file_path=e.file_path AND e.line BETWEEN a.start_line AND a.end_line
+               AND COALESCE(json_extract(e.properties,'$.confidence'),'static')='static'
+               AND json_extract(e.properties,'$.call_scope') IS NULL
+             ORDER BY e.target_id,a.file_path,a.start_line,e.line,e.call_position,a.id
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                serde_json::to_string(files)?,
+                serde_json::to_string(symbols)?,
+                limit as i64
+            ],
+            |r| {
+                Ok(GoCall {
+                    source: r.get(0)?,
+                    target: r.get(1)?,
+                    file: r.get(2)?,
+                    caller: r.get(3)?,
+                    start: r.get(4)?,
+                    function: r.get(5)?,
+                    line: r.get(6)?,
+                    position: r.get(7)?,
+                    binding: r.get(8)?,
+                    target_file: r.get(9)?,
+                    target_start: r.get(10)?,
+                    callee: r.get(11)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn static_calls_to(&self, target: &str, limit: usize) -> Result<Vec<CodeEdge>> {
+        self.static_calls_to_page(target, limit, 0)
+    }
+    pub(crate) fn static_calls_to_page(
+        &self,
+        target: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges AS e INDEXED BY idx_edges_target \
+             WHERE e.target_id = ?1 AND e.type = 'calls' AND e.line > 0 \
+               AND COALESCE(json_extract(e.properties, '$.confidence'), 'static') = 'static' \
+               AND EXISTS (SELECT 1 FROM file_hashes WHERE file_path = e.file_path) \
+               AND (e.source_id = 'file:' || e.file_path OR EXISTS \
+                    (SELECT 1 FROM nodes WHERE id = e.source_id AND file_path = e.file_path)) \
+             ORDER BY e.file_path, e.line, e.call_position, e.id LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_and_then(
+            params![target, limit as i64, offset as i64],
+            row_to_code_edge,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// One direct call from a matching test or non-test scope. Exclude
+    /// self recursion and require a live source symbol around the call.
+    pub(crate) fn first_scoped_call(&self, target: &str, test: bool) -> Result<Option<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges AS e INDEXED BY idx_edges_target \
+             CROSS JOIN nodes AS n ON n.id=e.source_id \
+             WHERE e.target_id=?1 AND e.source_id!=?1 AND e.type='calls' AND e.line>0 \
+               AND n.is_test=?2 AND n.type IN ('method','function') \
+               AND n.file_path=e.file_path AND e.line BETWEEN n.start_line AND n.end_line \
+               AND COALESCE(json_extract(e.properties, '$.confidence'), 'static')='static' \
+               AND EXISTS (SELECT 1 FROM file_hashes WHERE file_path=e.file_path) \
+             ORDER BY e.file_path,e.line,e.call_position,e.id LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![target, test], row_to_code_edge)
+            .optional()?)
+    }
+
+    /// Bounded snapshot lookup for Rust trait review. Never treat the
+    /// prefix of an overload set as a unique return type or implementation.
+    pub(crate) fn rust_review_nodes(&self, name: &str) -> Result<Option<Vec<CodeNode>>> {
+        self.rust_review_set(name, 32)
+    }
+
+    pub(crate) fn rust_review_set(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<CodeNode>>> {
+        let _scope = self.read_scope()?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT * FROM nodes WHERE name=?1 AND language='rust'
+             AND type IN ('struct','enum','type_alias','interface','function','method')
+             ORDER BY file_path,start_line,start_column,id LIMIT ?2",
+        )?;
+        let rows = stmt.query_and_then(params![name, limit as i64 + 1], row_to_stored_node)?;
+        let nodes = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if nodes.len() > limit {
+            return Ok(None);
+        }
+        self.hydrate_nodes(nodes).map(Some)
+    }
+
+    /// Macro arguments are token trees, so no ordinary incoming edge exists.
+    /// Intersect the two FTS posting lists before loading bounded function bodies.
+    /// If the set overflows, decline the whole set rather than rank an arbitrary prefix.
+    pub(crate) fn rust_assertion_bodies(&self, name: &str) -> Result<Option<Vec<CodeNode>>> {
+        let _scope = self.read_scope()?;
+        let query = format!(
+            r#"signature:"assert" AND signature:"{}""#,
+            name.replace('"', "\"\"")
+        );
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT n.* FROM fts_nodes JOIN nodes n ON n.rowid=fts_nodes.rowid
+             WHERE fts_nodes MATCH ?1 AND n.language='rust' AND n.type IN ('function','method')
+             LIMIT 13",
+        )?;
+        let rows = stmt.query_and_then([query], row_to_stored_node)?;
+        let nodes = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if nodes.len() > 12 {
+            return Ok(None);
+        }
+        let mut nodes = self.hydrate_nodes(nodes)?;
+        nodes.sort_by(|a, b| {
+            (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id))
+        });
+        Ok(Some(nodes))
+    }
+
     /// Candidate lines are inspected separately, never added to the BFS.
+    /// Preselect Python siblings and named importers. Imports narrow the
+    /// work list only. Source syntax must independently establish the binding.
+    pub(crate) fn python_review_calls(
+        &self,
+        node: &CodeNode,
+        limit: usize,
+        package: bool,
+    ) -> Result<Vec<CodeEdge>> {
+        let path = node.file_path.strip_suffix(".py").unwrap_or_default();
+        let module = path.strip_prefix("src/").unwrap_or(path).replace('/', ".");
+        let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let mut stmt=self.conn.prepare_cached(
+            "SELECT * FROM (
+             SELECT e.*, (e.file_path=?2 OR
+               (?3<>'' AND instr(e.file_path,?3||'/')=1 AND instr(substr(e.file_path,length(?3)+2),'/')=0)
+               OR e.file_path IN (SELECT file_path FROM edges INDEXED BY idx_edges_target
+                 WHERE target_id=?4 AND type='imports')) AS preferred
+             FROM edges AS e INDEXED BY idx_edges_target
+             WHERE e.target_id=?1 AND e.type='calls'
+             AND json_extract(e.properties,'$.confidence')='heuristic')
+             WHERE preferred OR json_extract(properties,'$.python_projection_hint') IS NOT NULL
+                OR (?6 IS NOT NULL AND file_path IN (
+               SELECT file_path FROM edges INDEXED BY idx_edges_target
+               WHERE target_id=?6 AND type='imports'))
+             ORDER BY preferred DESC,file_path,line,call_position,id LIMIT ?5")?;
+        let rows = stmt.query_and_then(
+            params![
+                node.id,
+                node.file_path,
+                folder,
+                format!("module:{module}"),
+                limit as i64,
+                module
+                    .rsplit_once('.')
+                    .filter(|_| package)
+                    .map(|(parent, _)| format!("module:{parent}"))
+            ],
+            row_to_code_edge,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Only for a continuation. Two state files may share a generation
+    /// despite indexing different contents at the same repository root.
+    pub(crate) fn review_snapshot(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT file_path,content_hash FROM file_hashes ORDER BY file_path")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            for i in [0, 1] {
+                let data: String = row.get(i)?;
+                hash.update((data.len() as u64).to_be_bytes());
+                hash.update(data.as_bytes());
+            }
+        }
+        Ok(hex::encode(hash.finalize()))
+    }
+
+    /// Only heuristic edges with an exact reviewed receiver trail.
+    /// The parser and the resolver do not confirm these calls.
+    pub(crate) fn hinted_method_calls(
+        &self,
+        node: &CodeNode,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges e INDEXED BY idx_edges_target
+             WHERE e.target_id=?1 AND e.type='calls'
+               AND json_extract(e.properties,'$.confidence')='heuristic'
+               AND json_extract(e.properties,'$.ts_hint') IS NOT NULL
+               AND EXISTS(SELECT 1 FROM nodes WHERE id=e.source_id AND file_path=e.file_path)
+             ORDER BY json_extract(e.properties,'$.ts_chain') IS NOT NULL,e.file_path,e.line,e.call_position,e.id LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_and_then(
+            params![node.id, limit as i64, offset as i64],
+            row_to_code_edge,
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Heuristic only. The indexed call token and its enclosing class
+    /// must agree with this declaration even on a line with two receivers.
+    pub(crate) fn lexical_method_calls(
+        &self,
+        node: &CodeNode,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges e INDEXED BY idx_edges_target
+            WHERE e.target_id=?1 AND e.type='calls' AND e.file_path=?2
+            AND json_extract(e.properties,'$.confidence')='heuristic'
+            AND json_extract(e.properties,'$.ts_lexical')=?1
+            AND EXISTS(SELECT 1 FROM nodes WHERE id=e.source_id AND file_path=e.file_path)
+            ORDER BY e.line,e.call_position,e.id LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_and_then(
+            params![node.id, node.file_path, limit as i64, offset as i64],
+            row_to_code_edge,
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// An unresolved script member call with too many same-named declarations
+    /// is stored under only the first few targets. The indexer sorts those
+    /// targets identically for every unresolved member with this spelling.
+    /// Read one copy per token via the first callable's target index. Never
+    /// expose that sibling as a receiver or carry over its binding evidence.
+    pub(crate) fn truncated_member_sites(
+        &self,
+        name: &str,
+        language: Language,
+        limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges e INDEXED BY idx_edges_target
+             JOIN file_hashes h ON h.file_path=e.file_path
+             WHERE e.target_id=(
+                  SELECT id FROM nodes INDEXED BY idx_nodes_name
+                  WHERE name=?1 AND type IN ('function','method') AND language<>'go'
+                  ORDER BY file_path,start_line,id LIMIT 1
+             ) AND e.target_name=?1 AND e.type='calls' AND e.call_position>0
+               AND ((?3 AND h.language='python') OR (NOT ?3 AND h.language IN ('javascript','typescript','tsx','jsx')))
+               AND json_extract(e.properties,'$.candidates_truncated')='true'
+               AND json_extract(e.properties,'$.confidence')='heuristic'
+               AND json_extract(e.properties,'$.call_form')='member'
+               AND json_extract(e.properties,'$.resolution')='polymorphic'
+               AND (e.source_id='file:'||e.file_path OR EXISTS (
+                    SELECT 1 FROM nodes n WHERE n.id=e.source_id AND n.file_path=e.file_path))
+             ORDER BY e.file_path,e.line,e.call_position,e.id LIMIT ?2",
+        )?;
+        let rows = stmt.query_and_then(
+            params![name, limit as i64, language == Language::Python],
+            row_to_code_edge,
+        )?;
+        let mut sites = Vec::new();
+        for row in rows {
+            let mut token = row?;
+            token.target.clear();
+            if let Some(properties) = &mut token.metadata {
+                properties.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "call_position"
+                            | "call_form"
+                            | "ts_test_syntax"
+                            | "ts_test_line"
+                            | "ts_test_title"
+                            | "confidence"
+                    )
+                });
+            }
+            sites.push(token);
+        }
+        Ok(sites)
+    }
+
+    /// Invocation tokens only. A candidate target is a lookup hint, never
+    /// evidence for a change. Exclude stale, synthetic and out-of-range
+    /// callers before asking a language provider about the exact token.
+    pub(crate) fn change_call_tokens(
+        &self,
+        node: &CodeNode,
+        limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt=self.conn.prepare_cached(
+            "SELECT e.* FROM edges e INDEXED BY idx_edges_target
+             CROSS JOIN nodes n ON n.id=e.source_id AND n.file_path=e.file_path
+             WHERE e.target_id=?1 AND e.type='calls' AND e.target_name=?2 AND e.call_position>0
+               AND n.type IN ('method','function') AND e.line BETWEEN n.start_line AND n.end_line
+               AND ((?3 AND n.language='python') OR (NOT ?3 AND n.language IN ('javascript','typescript','tsx','jsx')))
+               AND json_extract(e.properties,'$.confidence')='heuristic'
+               AND json_extract(e.properties,'$.call_form')='member'
+               AND EXISTS(SELECT 1 FROM file_hashes f WHERE f.file_path=e.file_path)
+             ORDER BY n.is_test,e.file_path!=?4,e.file_path,e.line,e.call_position,e.id LIMIT ?5",
+        )?;
+        let rows = stmt.query_and_then(
+            params![
+                node.id,
+                node.name,
+                node.language == Language::Python,
+                node.file_path,
+                limit as i64
+            ],
+            row_to_code_edge,
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub(crate) fn candidate_calls(
         &self,
         targets: &[String],
         limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        self.candidate_calls_by_reason(targets, limit, None)
+    }
+
+    pub(crate) fn candidate_calls_by_reason(
+        &self,
+        targets: &[String],
+        limit: usize,
+        reason: Option<&str>,
     ) -> Result<Vec<CodeEdge>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT e.* FROM edges AS e INDEXED BY idx_edges_target \
@@ -1178,10 +1885,11 @@ impl GraphStore {
                     OR (e.source_id = 'file:' || e.file_path AND EXISTS \
                         (SELECT 1 FROM file_hashes WHERE file_path = e.file_path))) \
                AND json_extract(e.properties, '$.confidence') = 'heuristic' \
-             ORDER BY e.file_path, e.line, e.id LIMIT ?2",
+               AND (?3 IS NULL OR json_extract(e.properties,'$.resolution') = ?3) \
+             ORDER BY e.file_path, e.line, e.call_position, e.id LIMIT ?2",
         )?;
         let rows = stmt.query_and_then(
-            params![serde_json::to_string(targets)?, limit as i64],
+            params![serde_json::to_string(targets)?, limit as i64, reason],
             row_to_code_edge,
         )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1197,7 +1905,7 @@ impl GraphStore {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT * FROM edges INDEXED BY idx_edges_target \
                          WHERE target_id = ?1 AND type = ?2 \
-                         ORDER BY source_id, type, file_path, line, id",
+                         ORDER BY source_id, type, file_path, line, call_position, id",
                 )?;
                 let rows = stmt.query_and_then(params![node_id, t], row_to_code_edge)?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1206,13 +1914,132 @@ impl GraphStore {
             None => {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT * FROM edges WHERE target_id = ?1 \
-                         ORDER BY source_id, type, file_path, line, id",
+                         ORDER BY source_id, type, file_path, line, call_position, id",
                 )?;
                 let rows = stmt.query_and_then(params![node_id], row_to_code_edge)?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(Into::into)
             }
         }
+    }
+
+    /// Python invocation options at one reverse frontier. Asking about a token
+    /// is not a binding. Keep this separate from static/incoming APIs.
+    pub(crate) fn python_test_options(
+        &self,
+        targets: &[String],
+        limit: usize,
+    ) -> Result<Vec<(CodeEdge, String, u32)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.*, n.name AS caller_name, n.start_line AS caller_line
+             FROM edges AS e INDEXED BY idx_edges_target
+             CROSS JOIN nodes AS n ON n.id=e.source_id AND n.file_path=e.file_path
+             CROSS JOIN nodes AS t ON t.id=e.target_id
+             WHERE e.target_id IN (SELECT value FROM json_each(?1))
+               AND e.type='calls' AND n.id!=t.id AND n.language='python' AND t.language='python'
+               AND n.type IN ('function','method') AND t.type IN ('function','method')
+               AND e.line BETWEEN n.start_line AND n.end_line
+               AND e.call_position>0 AND e.target_name=t.name
+               AND json_extract(e.properties,'$.call_scope') IS NULL
+               AND (json_extract(e.properties,'$.confidence') IS NULL OR
+                    (json_extract(e.properties,'$.confidence')='heuristic'
+                     AND json_extract(e.properties,'$.call_form')='member'))
+               AND EXISTS(SELECT 1 FROM file_hashes h WHERE h.file_path=e.file_path)
+             ORDER BY e.target_id,e.id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![serde_json::to_string(targets)?, limit as i64],
+            |r| {
+                Ok((
+                    row_to_code_edge(r)?,
+                    r.get("caller_name")?,
+                    r.get("caller_line")?,
+                ))
+            },
+        )?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Include unresolved tokens in native static checks, without ever treating
+    /// a missing target as a binding. The source index bounds the search
+    /// to the selected body. Recheck the invocation against current text.
+    pub(crate) fn native_call_options(
+        &self,
+        source: &str,
+        language: Language,
+        limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt=self.conn.prepare_cached(
+            "SELECT e.*,
+                t.id IS NOT NULL AND (
+                    json_extract(e.properties,'$.confidence') IS NULL
+                    OR json_extract(e.properties,'$.confidence')='static'
+                ) AND (
+                      (?3='go' AND (t.type='function' OR json_extract(e.properties,'$.receiver_hint') IS NOT NULL))
+                      OR (?3='rust' AND (
+                            (t.type='method' AND t.rust_impl_owner_id IS NOT NULL
+                                AND json_extract(e.properties,'$.receiver_hint') IS NOT NULL)
+                         OR (t.type='function' AND json_extract(e.properties,'$.receiver_hint') IS 'rust_module_function'
+                                AND json_extract(e.properties,'$.rust_free_module') IS t.file_path)
+                         OR (t.type='function' AND t.file_path=n.file_path
+                                AND json_extract(e.properties,'$.rust_local_function') IS t.id)
+                      ))
+                    )
+                    AND EXISTS(SELECT 1 FROM file_hashes h WHERE h.file_path=t.file_path)
+                    AS bound
+             FROM edges AS e INDEXED BY idx_edges_source_type
+             CROSS JOIN nodes AS n ON n.id=e.source_id AND n.file_path=e.file_path
+             LEFT JOIN nodes AS t ON t.id=e.target_id AND t.language=?3
+                        AND t.type IN ('method','function') AND t.name=e.target_name
+             WHERE e.source_id=?1 AND e.type='calls'
+                AND n.language=?3 AND n.type IN ('method','function')
+                AND e.line BETWEEN n.start_line AND n.end_line
+                AND e.call_position>0 AND e.target_name IS NOT NULL
+             ORDER BY e.id LIMIT ?2")?;
+        let rows = stmt.query_map(params![source, limit as i64, language.as_str()], |row| {
+            let mut edge = row_to_code_edge(row)?;
+            if !row.get::<_, bool>("bound")? {
+                edge.metadata
+                    .get_or_insert_with(Default::default)
+                    .insert("confidence".into(), "heuristic".into());
+            }
+            Ok(edge)
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Fetch one capped fan-out for a definition check. These provisional
+    /// rows include unresolved members and explicit CommonJS export
+    /// candidates. They never prove a static path.
+    /// Restrict both ends before loading arbitrary same-spelling candidates.
+    pub(crate) fn script_call_options(
+        &self,
+        source: &str,
+        python: bool,
+        limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.* FROM edges e INDEXED BY idx_edges_source_type
+             CROSS JOIN nodes n ON n.id=e.source_id AND n.file_path=e.file_path
+             CROSS JOIN nodes t ON t.id=e.target_id
+             WHERE e.source_id=?1 AND e.type='calls'
+               AND n.type IN ('method','function') AND e.line BETWEEN n.start_line AND n.end_line
+               AND t.type IN ('method','function')
+               AND ((?2 AND n.language='python' AND t.language='python') OR
+                 (NOT ?2 AND n.language IN ('javascript','typescript','tsx','jsx')
+                         AND t.language IN ('javascript','typescript','tsx','jsx')))
+               AND (json_extract(e.properties,'$.confidence') IS NULL OR
+                   (json_extract(e.properties,'$.confidence')='heuristic'
+                    AND (json_extract(e.properties,'$.call_form')='member'
+                         OR (t.type='function' AND json_extract(e.properties,'$.ts_required_target')=t.id
+                            AND json_extract(e.properties,'$.ts_destructured')=t.file_path))
+                    AND e.call_position>0 AND e.target_name=t.name))
+               AND EXISTS(SELECT 1 FROM file_hashes h WHERE h.file_path=e.file_path)
+               AND EXISTS(SELECT 1 FROM file_hashes h WHERE h.file_path=t.file_path)
+             ORDER BY e.id LIMIT ?3",
+        )?;
+        let rows = stmt.query_and_then(params![source, python, limit as i64], row_to_code_edge)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Return confirmed outgoing edges for one BFS frontier.  The joins keep
@@ -1234,7 +2061,7 @@ impl GraphStore {
              INNER JOIN nodes source_nodes ON source_nodes.id = edges.source_id \
              INNER JOIN nodes target_nodes ON target_nodes.id = edges.target_id \
              WHERE edges.type = ? AND edges.source_id IN ({placeholders}) \
-             ORDER BY edges.source_id, edges.target_id, edges.file_path, edges.line, edges.id"
+             ORDER BY edges.source_id, edges.target_id, edges.file_path, edges.line, edges.call_position, edges.id"
         );
         let mut values = Vec::with_capacity(source_ids.len() + 1);
         values.push(SqlValue::Text(edge_type.to_string()));
@@ -1262,18 +2089,8 @@ impl GraphStore {
             .collect())
     }
 
-    /// Return bounded confirmed impact relationships in canonical edge order:
-    /// incoming static dependencies and optional outgoing container members.
-    /// Endpoints are symbols or, for Imports, canonical indexed-file anchors.
-    /// Heuristic bindings remain outside traversal.
-    /// The caller requests one extra row to detect an edge-work cutoff.
-    pub(crate) fn get_confirmed_impact_edges(
-        &self,
-        node_id: &str,
-        include_members: bool,
-        limit: usize,
-    ) -> Result<Vec<CodeEdge>> {
-        let mut stmt = self.conn.prepare_cached(
+    fn impact_query(&self) -> Result<rusqlite::CachedStatement<'_>> {
+        Ok(self.conn.prepare_cached(
             "SELECT edges.* FROM edges \
              LEFT JOIN nodes source_nodes ON source_nodes.id = edges.source_id \
              LEFT JOIN nodes target_nodes ON target_nodes.id = edges.target_id \
@@ -1289,9 +2106,58 @@ impl GraphStore {
                AND COALESCE(json_extract(edges.properties, '$.confidence'), 'static') <> 'heuristic' \
                AND (source_nodes.id IS NOT NULL OR source_files.file_path IS NOT NULL) \
                AND (target_nodes.id IS NOT NULL OR target_files.file_path IS NOT NULL) \
-             ORDER BY edges.source_id, edges.target_id, edges.type, edges.file_path, edges.line, edges.id \
+             ORDER BY edges.source_id, edges.target_id, edges.type, edges.file_path, edges.line, edges.call_position, edges.id \
              LIMIT ?3",
-        )?;
+        )?)
+    }
+
+    /// At the depth frontier only the next endpoint and edge count affect
+    /// the traversal. Keep the exact same SQL order, filtering and extra
+    /// row for cutoff detection without decoding full edge metadata.
+    pub(crate) fn impact_frontier(
+        &self,
+        node_id: &str,
+        include_members: bool,
+        remaining: usize,
+        mut unseen: impl FnMut(&str) -> bool,
+    ) -> Result<(usize, bool, bool)> {
+        let mut stmt = self.impact_query()?;
+        let from = stmt.column_index("source_id")?;
+        let to = stmt.column_index("target_id")?;
+        let ty = stmt.column_index("type")?;
+        let mut rows = stmt.query(params![node_id, include_members, (remaining + 1) as i64])?;
+        let mut count = 0;
+        let mut deeper = false;
+        while let Some(row) = rows.next()? {
+            if count == remaining {
+                return Ok((count, deeper, true));
+            }
+            count += 1;
+            if !deeper {
+                let index = if row.get_ref(ty)?.as_bytes().ok() == Some(b"contains") {
+                    to
+                } else {
+                    from
+                };
+                let id: String = row.get(index)?;
+                deeper = unseen(&id);
+            }
+        }
+        Ok((count, deeper, false))
+    }
+
+    /// Return bounded confirmed impact relationships in canonical edge order:
+    /// incoming static dependencies and optional outgoing container members.
+    /// Endpoints are symbols or, for Imports, canonical indexed-file anchors.
+    /// Heuristic bindings remain outside traversal.
+    /// The caller requests one extra row to detect an edge-work cutoff.
+    pub(crate) fn get_confirmed_impact_edges(
+        &self,
+        node_id: &str,
+        include_members: bool,
+        limit: usize,
+    ) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.impact_query()?;
         let rows = stmt.query_and_then(
             params![node_id, include_members, limit as i64],
             row_to_code_edge,
@@ -1397,7 +2263,7 @@ impl GraphStore {
                      INDEXED BY idx_edges_source_target_type_location \
                    WHERE candidate.source_id = {source} AND candidate.target_id = {target} \
                      AND COALESCE(json_extract(candidate.properties, '$.confidence'), 'static') <> 'heuristic' \
-                   ORDER BY candidate.type, candidate.file_path, candidate.line, candidate.id LIMIT 1 \
+                   ORDER BY candidate.type, candidate.file_path, candidate.line, candidate.call_position, candidate.id LIMIT 1 \
                  )"
             );
             let mut statement = self.conn.prepare_cached(&sql)?;
@@ -1410,6 +2276,7 @@ impl GraphStore {
                     row.get::<_, String>("type")?,
                     row.get::<_, Option<String>>("file_path")?,
                     row.get::<_, Option<i64>>("line")?,
+                    row.get::<_, i64>("call_position")?,
                     row.get::<_, i64>("id")?,
                 );
                 let edge = row_to_code_edge(row)?;
@@ -1561,7 +2428,7 @@ impl GraphStore {
                 .join(", ");
             let query = format!(
                 "SELECT * FROM edges WHERE target_name IN ({placeholders}) \
-                 ORDER BY source_id, target_id, type, file_path, line, id"
+                 ORDER BY source_id, target_id, type, file_path, line, call_position, id"
             );
             let values = target_name_batch
                 .iter()
@@ -1608,6 +2475,51 @@ impl GraphStore {
             .map_err(Into::into)
     }
 
+    /// Import locations and resolved destinations for the reading map. The
+    /// display order and cap are applied to formatted lines by the caller.
+    pub(crate) fn import_destinations(
+        &self,
+        paths: &[String],
+    ) -> Result<BTreeSet<(String, u32, String)>> {
+        let mut out = BTreeSet::new();
+        if paths.is_empty() {
+            return Ok(out);
+        }
+        let _scope = self.read_scope()?;
+        // Keep the normal edge converter for legacy empty paths/zero lines
+        // whose locations are still in the properties envelope. Joining the
+        // destination by ID also discards unresolved module names.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.*, n.file_path AS destination
+             FROM edges e JOIN nodes n ON n.id=e.target_id
+             WHERE e.file_path=?1 AND e.type='imports'",
+        )?;
+        let files: BTreeSet<_> = paths.iter().map(String::as_str).collect();
+        for path in files.iter().copied().chain(std::iter::once("")) {
+            let mut rows = stmt.query([path])?;
+            while let Some(row) = rows.next()? {
+                let edge = row_to_code_edge(row)?;
+                if files.contains(edge.file_path.as_str()) {
+                    let target: String = row.get("destination")?;
+                    if edge.file_path != target {
+                        out.insert((edge.file_path, edge.line, target));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn raw_imports_in_file(&self, path: &str) -> Result<Vec<CodeEdge>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT * FROM edges WHERE file_path=?1 AND type='imports'
+             AND target_id LIKE 'module:%' ORDER BY line,id",
+        )?;
+        let rows = stmt.query_and_then([path], row_to_code_edge)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     /// Remove every derived import edge before re-resolving imports against a
     /// changed symbol/file set. Extracted raw module edges are retained.
     pub fn delete_resolved_import_edges(&self) -> Result<()> {
@@ -1627,7 +2539,8 @@ impl GraphStore {
                 edge.target,
                 edge.kind.as_str(),
                 edge.file_path,
-                edge.line
+                edge.line,
+                call_position(edge),
             ],
         )?;
         Ok(())
@@ -1647,20 +2560,13 @@ impl GraphStore {
                     edge.target,
                     edge.kind.as_str(),
                     edge.file_path,
-                    edge.line
+                    edge.line,
+                    call_position(edge),
                 ])?;
             }
             let mut insert = store.conn.prepare_cached(UPSERT_EDGE_SQL)?;
             for edge in inserted {
-                insert.execute(params![
-                    edge.source,
-                    edge.target,
-                    edge.kind.as_str(),
-                    edge.file_path,
-                    edge.line,
-                    edge.target_name,
-                    build_edge_properties(edge),
-                ])?;
+                write_edge(&mut insert, edge)?;
             }
             Ok(())
         })
@@ -1676,11 +2582,47 @@ impl GraphStore {
         let _scope = self.read_scope()?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT id,type,name,qualified_name,file_path,start_line,end_line,
-                    start_column,end_column,language,NULL AS doc_comment,metadata,
-                    1 AS body_in_signature,NULL AS signature,rust_impl_owner_id
+                    start_column,end_column,language,metadata,rust_impl_owner_id
              FROM nodes ORDER BY file_path,start_line,start_column,id",
         )?;
-        let rows = stmt.query_and_then([], row_to_stored_node)?;
+        // Only two optional flags survive the binding projection. Skip legacy
+        // bodies and any other metadata without allocating a JSON map per node.
+        // Value preserves the converter's tolerance of non-boolean old flags.
+        #[derive(Default, serde::Deserialize)]
+        struct Flags {
+            exported: Option<serde_json::Value>,
+            local: Option<serde_json::Value>,
+        }
+        let rows = stmt.query_map([], |row| {
+            let flags: Flags = row
+                .get_ref(10)?
+                .as_str()
+                .ok()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let kind: String = row.get(1)?;
+            let language: String = row.get(9)?;
+            Ok(StoredNode {
+                node: CodeNode {
+                    id: row.get(0)?,
+                    kind: NodeKind::from_str_loose(&kind).unwrap_or(NodeKind::Variable),
+                    name: row.get(2)?,
+                    qualified_name: row.get(3)?,
+                    file_path: row.get(4)?,
+                    start_line: row.get(5)?,
+                    end_line: row.get(6)?,
+                    start_column: row.get(7).unwrap_or(0),
+                    end_column: row.get(8).unwrap_or(0),
+                    language: Language::from_str_loose(&language).unwrap_or(Language::TypeScript),
+                    exported: flags.exported.and_then(|v| v.as_bool()),
+                    is_local: flags.local.and_then(|v| v.as_bool()).unwrap_or(false),
+                    documentation: None,
+                    body: None,
+                    rust_impl: None,
+                },
+                rust_impl_owner_id: row.get(11)?,
+            })
+        })?;
         self.hydrate_nodes(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -1699,7 +2641,7 @@ impl GraphStore {
     pub fn get_all_edges(&self) -> Result<Vec<CodeEdge>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT * FROM edges ORDER BY source_id, target_id, type")?;
+            .prepare_cached("SELECT * FROM edges ORDER BY source_id, target_id, type, file_path, line, call_position, id")?;
         let rows = stmt.query_and_then([], row_to_code_edge)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
@@ -2199,6 +3141,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn initial_bulk_fts_is_atomic_and_restores_incremental_updates() {
+        let store = setup();
+        let count = |term: &str| {
+            store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM fts_nodes WHERE fts_nodes MATCH ?1",
+                    [term],
+                    |r| r.get::<_, usize>(0),
+                )
+                .unwrap()
+        };
+        let node = make_node("id", "uniqueAlpha", "a.ts", NodeKind::Function, 1);
+        assert!(store.standard_node_triggers().unwrap());
+        let fail: Result<()> = store.with_index_transaction(true, |s| {
+            assert!(!s.standard_node_triggers()?);
+            s.upsert_nodes(std::slice::from_ref(&node))?;
+            s.advance_generation()?;
+            Err(crate::error::CodeFactsError::Other(
+                "abort initial build".into(),
+            ))
+        });
+        assert!(fail.is_err());
+        assert!(store.standard_node_triggers().unwrap());
+        assert_eq!(store.generation().unwrap(), 0);
+        assert_eq!(count("uniqueAlpha"), 0);
+        store
+            .with_index_transaction(true, |s| {
+                assert!(!s.standard_node_triggers()?);
+                s.upsert_nodes(std::slice::from_ref(&node))?;
+                s.advance_generation()?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.standard_node_triggers().unwrap());
+        assert_eq!(count("uniqueAlpha"), 1);
+        store
+            .with_index_transaction(true, |s| {
+                assert!(s.standard_node_triggers()?);
+                s.upsert_nodes(&[make_node(
+                    "id",
+                    "uniqueBravo",
+                    "a.ts",
+                    NodeKind::Function,
+                    1,
+                )])
+            })
+            .unwrap();
+        assert_eq!(count("uniqueAlpha"), 0);
+        assert_eq!(count("uniqueBravo"), 1);
+        store.delete_file_nodes("a.ts").unwrap();
+        assert_eq!(count("uniqueBravo"), 0);
+        store
+            .conn
+            .execute_batch("INSERT INTO fts_nodes(fts_nodes,rank) VALUES('integrity-check',1)")
+            .unwrap();
+    }
+
+    #[test]
+    fn bulk_fts_falls_back_for_custom_triggers_and_outer_transactions() {
+        let store = setup();
+        store
+            .with_transaction(|s| {
+                s.with_index_transaction(true, |inside| {
+                    assert!(inside.standard_node_triggers()?);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        store.conn.execute_batch("CREATE TRIGGER custom AFTER INSERT ON nodes BEGIN SELECT RAISE(ABORT,'custom'); END").unwrap();
+        let e = store
+            .with_index_transaction(true, |s| {
+                s.upsert_nodes(&[make_node("id", "name", "a.ts", NodeKind::Function, 1)])
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("custom"), "{e}");
+    }
+
     /// Build a minimal test edge.
     fn make_edge(source: &str, target: &str, kind: EdgeKind, file: &str, line: u32) -> CodeEdge {
         CodeEdge {
@@ -2210,6 +3231,60 @@ mod tests {
             target_name: None,
             metadata: None,
         }
+    }
+
+    #[test]
+    fn semantic_workspace_ranks_distinct_provider_files_without_hydrating_symbols() {
+        let store = setup();
+        let method = make_node("method", "send", "lib.ts", NodeKind::Method, 2);
+        store.upsert_node(&method).unwrap();
+        for (id, path) in [
+            ("owner", "lib.ts"),
+            ("parent", "base.ts"),
+            ("child", "child.ts"),
+            ("dep", "dep.ts"),
+            ("caller", "caller.ts"),
+            ("test", "z.test.ts"),
+            ("guess", "ambiguous.ts"),
+        ] {
+            store.upsert_file_hash(path, "hash", "typescript").unwrap();
+            store
+                .upsert_node(&make_node(id, id, path, NodeKind::Function, 1))
+                .unwrap();
+        }
+        store.upsert_file_hash("a.py", "hash", "python").unwrap();
+        let mut guess = make_edge("guess", "method", EdgeKind::Calls, "ambiguous.ts", 5);
+        guess.metadata = Some(HashMap::from([("confidence".into(), "heuristic".into())]));
+        store
+            .upsert_edges(&[
+                make_edge("owner", "method", EdgeKind::Contains, "lib.ts", 2),
+                make_edge("owner", "parent", EdgeKind::Extends, "lib.ts", 1),
+                make_edge("child", "owner", EdgeKind::Implements, "child.ts", 1),
+                make_edge("file:lib.ts", "dep", EdgeKind::Imports, "lib.ts", 1),
+                make_edge("caller", "method", EdgeKind::Calls, "caller.ts", 2),
+                make_edge("caller", "method", EdgeKind::Calls, "caller.ts", 3),
+                make_edge("test", "method", EdgeKind::Calls, "z.test.ts", 2),
+                make_edge("file:a.py", "method", EdgeKind::Calls, "a.py", 3),
+                guess,
+            ])
+            .unwrap();
+        let ranked = |limit| {
+            store
+                .semantic_workspace_files(&method, &[Language::TypeScript], limit)
+                .unwrap()
+        };
+        assert_eq!(ranked(2), ["z.test.ts", "caller.ts"]);
+        assert_eq!(
+            ranked(64),
+            [
+                "z.test.ts",
+                "caller.ts",
+                "ambiguous.ts",
+                "base.ts",
+                "child.ts",
+                "dep.ts"
+            ]
+        );
     }
 
     // -- upsert_node / get_node round-trip ---------------------------------
@@ -2285,6 +3360,62 @@ mod tests {
         assert_eq!(out[0].source, "n1");
         assert_eq!(out[0].target, "n2");
         assert_eq!(out[0].kind, EdgeKind::Calls);
+    }
+
+    #[test]
+    fn import_destinations_match_resolved_full_graph_including_legacy_locations() {
+        let store = setup();
+        let paths = vec![
+            "entry.ts".to_owned(),
+            "other.ts".to_owned(),
+            "entry.ts".to_owned(),
+        ];
+        store
+            .upsert_nodes(&[
+                make_node("e", "entry", "entry.ts", NodeKind::Function, 1),
+                make_node("o", "other", "other.ts", NodeKind::Function, 1),
+                make_node("a", "x", "export.ts", NodeKind::Function, 1),
+                make_node("b", "y", "export.ts", NodeKind::Function, 3),
+                make_node("n", "noise", "noise.ts", NodeKind::Function, 1),
+            ])
+            .unwrap();
+        store
+            .upsert_edges(&[
+                make_edge("e", "a", EdgeKind::Imports, "entry.ts", 1),
+                make_edge("e", "b", EdgeKind::Imports, "entry.ts", 1),
+                make_edge("e", "o", EdgeKind::Calls, "entry.ts", 3),
+                make_edge("e", "module:unresolved", EdgeKind::Imports, "entry.ts", 2),
+                make_edge("o", "o", EdgeKind::Imports, "other.ts", 2),
+                make_edge("o", "e", EdgeKind::Imports, "other.ts", 1),
+                make_edge("n", "a", EdgeKind::Imports, "noise.ts", 1),
+            ])
+            .unwrap();
+        store.conn.execute(
+            r#"UPDATE edges SET file_path='',line=0,properties='{"filePath":"other.ts","line":"47"}' WHERE source_id='o' AND target_id='e'"#,[],
+        ).unwrap();
+        store.conn.execute(
+            r#"UPDATE edges SET file_path='',line=0,properties='{"filePath":"noise.ts","line":"22"}' WHERE source_id='n'"#,[],
+        ).unwrap();
+        let all_nodes: HashMap<_, _> = store
+            .get_all_nodes()
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.id, n.file_path))
+            .collect();
+        let expected: BTreeSet<_> = store
+            .get_all_edges()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Imports && paths.contains(&e.file_path))
+            .filter_map(|e| {
+                let target = all_nodes.get(&e.target)?;
+                (target != &e.file_path).then(|| (e.file_path, e.line, target.clone()))
+            })
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert!(expected.contains(&("other.ts".into(), 47, "entry.ts".into())));
+        assert_eq!(store.import_destinations(&paths).unwrap(), expected);
+        assert!(store.import_destinations(&[]).unwrap().is_empty());
     }
 
     #[test]
@@ -3641,6 +4772,33 @@ mod tests {
     }
 
     // -- split_identifier tests -------------------------------------------
+
+    #[test]
+    fn expansion_and_fts_keep_identical_word_boundaries() {
+        for (token, want) in [
+            ("", ""),
+            ("_A_", "_A_"),
+            ("x_1FooBAR", "x_1FooBAR x 1 foo bar"),
+            ("__A.biz-x_", "__A.biz-x_ a biz x"),
+            ("ÉId", "ÉId é id"),
+            ("xΣigma", "xΣigma x σigma"),
+            ("aB.XML2Client", "aB.XML2Client a b xml2 client"),
+            ("a_b__c", "a_b__c a b c"),
+            ("A_A", "A_A a a"),
+            ("render2Δ", "render2Δ render2 δ"),
+            ("ABÇtest", "ABÇtest ab çtest"),
+            ("KKEY", "KKEY"),
+        ] {
+            let mut actual = String::from("prev ");
+            append_identifier(&mut actual, token);
+            assert_eq!(actual, format!("prev {want}"));
+            assert_eq!(split_identifier(token), want);
+        }
+        assert_eq!(
+            crate::graph::retrieval::normalize_words("fooBar.ΔΔClient → MAX__DEPTH\nΣΣ"),
+            "foobar foo bar δδclient δδ client max__depth max depth σς"
+        );
+    }
 
     #[test]
     fn split_camel_case() {

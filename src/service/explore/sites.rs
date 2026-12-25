@@ -1,8 +1,8 @@
 //! Call spelling lookup. A syntactic match is not a dispatch decision.
 use std::fmt::Write;
 
+use super::simple_name;
 use super::{header, CodeFacts, CodeFactsError, Result, DEFAULT_BYTES, MAX_BYTES, MIN_BYTES};
-use crate::service::is_ascii_identifier;
 
 const MAX_ROWS: usize = 256;
 const FOOTER: usize = 128;
@@ -31,11 +31,7 @@ impl CodeFacts {
         prefix: Option<&str>,
         max_bytes: Option<usize>,
     ) -> Result<String> {
-        if !(1..=8).contains(&names.len())
-            || names
-                .iter()
-                .any(|n| n.len() > 128 || !is_ascii_identifier(n))
-        {
+        if !(1..=8).contains(&names.len()) || names.iter().any(|n| !simple_name(n)) {
             return Err(CodeFactsError::Mcp(
                 "call_names requires 1 to 8 bare ASCII identifiers of up to 128 bytes".into(),
             ));

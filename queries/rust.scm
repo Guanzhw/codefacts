@@ -75,7 +75,13 @@
 ; Method calls: obj.method()
 (call_expression
   function: (field_expression
-    field: (field_identifier) @name)) @reference.call
+    field: (field_identifier) @name)) @reference.method_call
+
+; Method calls with explicit type arguments: obj.method::<T>()
+(call_expression
+  function: (generic_function
+    function: (field_expression
+      field: (field_identifier) @name))) @reference.method_call
 
 ; Scoped calls: Module::function()
 (call_expression

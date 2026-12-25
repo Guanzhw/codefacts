@@ -258,10 +258,18 @@ impl Extractor {
         language: Language,
         source_text: &str,
     ) -> Result<Vec<CodeNode>> {
+        Self::nodes_from_bytes(tree, file_path, language, source_text.as_bytes())
+    }
+
+    pub(super) fn nodes_from_bytes(
+        tree: &Tree,
+        file_path: &str,
+        language: Language,
+        source_bytes: &[u8],
+    ) -> Result<Vec<CodeNode>> {
         let query = CodeParser::cached_query(language)?;
         let capture_names = query.capture_names();
         let mut cursor = QueryCursor::new();
-        let source_bytes = source_text.as_bytes();
 
         let mut nodes: Vec<CodeNode> = Vec::new();
         let mut seen: HashMap<String, usize> = HashMap::new();
@@ -336,6 +344,14 @@ impl Extractor {
 
             let name = node_text(&name_capture.node, source_bytes);
             let def_node = &def_capture.node;
+            if name_capture.node.kind() == "computed_property_name"
+                && (name.len() > 128
+                    || name.contains(|c: char| {
+                        !(c.is_alphanumeric() || matches!(c, '[' | ']' | '$' | '_' | '.'))
+                    }))
+            {
+                continue;
+            }
             let is_local = kind == NodeKind::Variable
                 && matches!(
                     language,
@@ -355,7 +371,9 @@ impl Extractor {
             let id = make_node_id(kind, file_path, &name, start_line);
 
             // Check if the node is exported (walk parent chain for export_statement).
-            let exported = is_exported(def_node);
+            // Exporting the surrounding class cannot export a private name.
+            let exported =
+                name_capture.node.kind() != "private_property_identifier" && is_exported(def_node);
 
             // Extract documentation comment above the node.
             let documentation = extract_documentation(def_node, source_bytes);
@@ -364,20 +382,32 @@ impl Extractor {
             // semantically to the following item but are sibling AST nodes;
             // retain adjacent attributes so downstream test classification can
             // distinguish `#[tokio::test]` from an ordinary async function.
-            let raw_body = if language == Language::Rust {
-                rust_item_source(def_node, source_bytes)
+            // A Lua byte literal can make a whole enclosing definition
+            // unrepresentable as text. Never put a lossy version into FTS.
+            let body = if language == Language::Rust {
+                Some(std::borrow::Cow::Owned(rust_item_source(
+                    def_node,
+                    source_bytes,
+                )))
             } else {
-                node_text(def_node, source_bytes)
-            };
-            let body = if raw_body.len() > MAX_BODY_LEN {
-                let end = raw_body.floor_char_boundary(MAX_BODY_LEN);
-                let mut truncated = raw_body[..end].to_string();
-                truncated.push_str("...");
-                truncated
-            } else {
-                raw_body
-            };
+                def_node
+                    .utf8_text(source_bytes)
+                    .ok()
+                    .map(std::borrow::Cow::Borrowed)
+            }
+            .map(|body| {
+                if body.len() > MAX_BODY_LEN {
+                    format!("{}...", &body[..body.floor_char_boundary(MAX_BODY_LEN)])
+                } else {
+                    body.into_owned()
+                }
+            });
             let qualified_name = assignment_name.or_else(|| {
+                // Go methods are declared outside the receiver's type body.
+                if language == Language::Go && kind == NodeKind::Method {
+                    return super::go_receiver::method_owner(*def_node, source_bytes)
+                        .map(|owner| format!("{owner}.{name}"));
+                }
                 (language == Language::Rust)
                     .then(|| rust_module_path(def_node, source_bytes))
                     .flatten()
@@ -410,7 +440,7 @@ impl Extractor {
                         start_column: def_node.start_position().column as u32,
                         end_column: def_node.end_position().column as u32,
                         language,
-                        body: Some(body),
+                        body,
                         documentation,
                         exported: Some(exported),
                         is_local,
@@ -432,7 +462,7 @@ impl Extractor {
                 start_column: def_node.start_position().column as u32,
                 end_column: def_node.end_position().column as u32,
                 language,
-                body: Some(body),
+                body,
                 documentation,
                 exported: Some(exported),
                 is_local,
@@ -475,13 +505,32 @@ impl Extractor {
         file_nodes: &[CodeNode],
         node_index: &HashMap<String, Vec<&CodeNode>>,
     ) -> Result<Vec<CodeEdge>> {
+        Self::edges_from_bytes(
+            tree,
+            file_path,
+            language,
+            source_text.as_bytes(),
+            file_nodes,
+            node_index,
+        )
+    }
+
+    pub(super) fn edges_from_bytes(
+        tree: &Tree,
+        file_path: &str,
+        language: Language,
+        source_bytes: &[u8],
+        file_nodes: &[CodeNode],
+        node_index: &HashMap<String, Vec<&CodeNode>>,
+    ) -> Result<Vec<CodeEdge>> {
         let query = CodeParser::cached_query(language)?;
         let capture_names = query.capture_names();
         let mut cursor = QueryCursor::new();
-        let source_bytes = source_text.as_bytes();
 
         let mut edges: Vec<CodeEdge> = Vec::new();
 
+        let mut go_cache = super::go_receiver::Cache::default();
+        let mut rust_locals = super::rust_receiver::Locals::default();
         // --- Containment edges (class/interface -> method) ---
         extract_containment_edges(file_nodes, &mut edges);
 
@@ -524,7 +573,7 @@ impl Extractor {
                         file_path,
                         source_bytes,
                         file_nodes,
-                        node_index,
+                        (node_index, &mut go_cache, &mut rust_locals),
                         &mut edges,
                     );
                 }
@@ -583,17 +632,27 @@ fn is_callable_value(mut node: tree_sitter::Node<'_>) -> bool {
 }
 
 /// Preserve a dotted assignment spelling without inferring the receiver's type.
-fn static_member_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    match node.kind() {
-        "identifier" => Some(node_text(&node, source)),
-        "member_expression" => {
-            let object = static_member_name(node.child_by_field_name("object")?, source)?;
-            let property = node.child_by_field_name("property")?;
-            (property.kind() == "property_identifier")
-                .then(|| format!("{object}.{}", node_text(&property, source)))
+fn static_member_name(mut node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    // Walk towards the root before allocating the spelling. Rebuilding
+    // each prefix recursively grows the stack and copies it at every dot.
+    let mut properties = Vec::new();
+    while node.kind() == "member_expression" {
+        let property = node.child_by_field_name("property")?;
+        if property.kind() != "property_identifier" {
+            return None;
         }
-        _ => None,
+        properties.push(property.byte_range());
+        node = node.child_by_field_name("object")?;
     }
+    if node.kind() != "identifier" {
+        return None;
+    }
+    let mut name = node_text(&node, source);
+    for range in properties.into_iter().rev() {
+        name.push('.');
+        name.push_str(&String::from_utf8_lossy(&source[range]));
+    }
+    Some(name)
 }
 
 /// Populate `qualified_name` for Method/Property nodes by finding their
@@ -731,7 +790,18 @@ fn extract_import_edges(
         .iter()
         .find(|c| capture_names[c.index as usize] == "source");
 
-    let (module_specifier, line) = if let Some(sc) = source_capture {
+    let (module_specifier, line) = if let Some(c) = m
+        .captures
+        .iter()
+        .find(|c| capture_names[c.index as usize] == "python_module")
+    {
+        let Some(spec) =
+            super::python_receiver::module_key(file_path, &node_text(&c.node, source_bytes))
+        else {
+            return;
+        };
+        (spec, c.node.start_position().row as u32 + 1)
+    } else if let Some(sc) = source_capture {
         let spec = strip_quotes(&node_text(&sc.node, source_bytes));
         let ln = sc.node.start_position().row as u32 + 1;
         (spec, ln)
@@ -750,6 +820,24 @@ fn extract_import_edges(
         (spec, ln)
     };
 
+    // The JS and TS module literal and its individual specifiers are
+    // separate matches. Read the entire clause from this statement.
+    if let Some(stmt) = source_capture
+        .and_then(|c| c.node.parent())
+        .filter(|n| n.kind() == "import_statement")
+    {
+        let raw = CodeEdge {
+            source: format!("file:{file_path}"),
+            target: format!("module:{module_specifier}"),
+            kind: EdgeKind::Imports,
+            file_path: file_path.into(),
+            line,
+            target_name: None,
+            metadata: None,
+        };
+        super::ts_receiver::esm::record(edges, raw, stmt, source_bytes);
+        return;
+    }
     // Collect individually imported names if available.
     let imported_names: Vec<String> = m
         .captures
@@ -947,7 +1035,11 @@ fn extract_call_edges(
     file_path: &str,
     source_bytes: &[u8],
     file_nodes: &[CodeNode],
-    node_index: &HashMap<String, Vec<&CodeNode>>,
+    (node_index, go_cache, rust_locals): (
+        &HashMap<String, Vec<&CodeNode>>,
+        &mut super::go_receiver::Cache,
+        &mut super::rust_receiver::Locals,
+    ),
     edges: &mut Vec<CodeEdge>,
 ) {
     // Resolve the callee name: prefer @name, then @method.
@@ -983,7 +1075,25 @@ fn extract_call_edges(
         line,
         call_capture.node.start_position().column as u32,
     );
-    let callee = resolve_node(&callee_name, file_path, file_nodes, node_index);
+    let private = name_capture.node.kind() == "private_property_identifier";
+    let (callee, decorated) = if private {
+        let Some((target, decorated)) = caller.and_then(|c| {
+            super::ts_receiver::private_names::target(
+                name_capture.node,
+                c,
+                node_index.get(&callee_name).map_or(&[], Vec::as_slice),
+                source_bytes,
+            )
+        }) else {
+            return;
+        };
+        (Some(target), decorated)
+    } else {
+        (
+            resolve_node(&callee_name, file_path, file_nodes, node_index),
+            false,
+        )
+    };
 
     let source_id = caller
         .map(|c| c.id.clone())
@@ -1011,21 +1121,120 @@ fn extract_call_edges(
     {
         metadata.insert("call_form".to_string(), "member".to_string());
     }
+    if private {
+        metadata.insert("ts_private_target".into(), target_id.clone());
+        if decorated {
+            metadata.insert("ts_lexical".into(), target_id.clone());
+            metadata.insert("receiver_hint".into(), "decorated_private_method".into());
+        } else {
+            metadata.insert("receiver_hint".into(), "ecmascript_private_method".into());
+        }
+    }
     // LSP columns count UTF-16 code units. Preserve the called name
     // location, since the receiver can start on a different line.
+    if file_path.ends_with(".py") && metadata.contains_key("call_form") {
+        if let Some(object) = call_capture
+            .node
+            .child_by_field_name("function")
+            .and_then(|n| n.child_by_field_name("object"))
+            .filter(|o| o.kind() == "identifier")
+        {
+            metadata.insert("object".into(), node_text(&object, source_bytes));
+        }
+    }
     if file_path.ends_with(".py") {
-        let point = name_capture.node.start_position();
-        let end = name_capture.node.start_byte();
-        // Avoid repeatedly decoding arbitrarily long generated lines.
-        if point.column <= 16 * 1024 {
-            if let Ok(prefix) = std::str::from_utf8(&source_bytes[end - point.column..end]) {
-                metadata.insert(
-                    "call_position".into(),
-                    format!("{}:{}", point.row + 1, prefix.encode_utf16().count()),
+        if let Some(scope) = caller
+            .filter(|n| matches!(n.kind, NodeKind::Function | NodeKind::Method))
+            .and_then(|n| python_call_scope(call_capture.node, n))
+        {
+            metadata.insert("call_scope".into(), scope.into());
+        }
+    }
+    if super::ts_receiver::tracks_bindings(file_path)
+        && caller.is_some_and(|n| script_callback(call_capture.node, n))
+    {
+        metadata.insert("call_scope".into(), "script_callback".into());
+    }
+    if file_path.ends_with(".go") && in_go_literal(call_capture.node) {
+        // The nearest indexed function owns the syntax, but creating a
+        // function value does not invoke its body. Keep distinct same-line
+        // sites when a direct call and a nested call share a target.
+        metadata.insert("call_scope".into(), "go_func_literal".into());
+        if !metadata.contains_key("call_form") {
+            if let Some(position) = token_position(name_capture.node, source_bytes) {
+                metadata.insert("call_position".into(), position);
+            }
+        }
+    }
+    if file_path.ends_with(".go")
+        && !metadata.contains_key("call_form")
+        && go_cache.hides_function(call_capture.node, &callee_name, source_bytes)
+    {
+        metadata.insert("go_bare_blocked".into(), "true".into());
+    }
+    if file_path.ends_with(".go") && metadata.contains_key("call_form") {
+        super::go_fields::annotate(call_capture.node, &mut metadata, source_bytes, go_cache);
+        super::go_receiver::annotate(
+            call_capture.node,
+            caller,
+            node_index.get(&callee_name).map_or(&[], Vec::as_slice),
+            &mut metadata,
+            source_bytes,
+            go_cache,
+        );
+    }
+    if file_path.ends_with(".rs") {
+        super::rust_receiver::annotate(
+            rust_locals,
+            call_capture.node,
+            caller,
+            node_index.get(&callee_name).map_or(&[], Vec::as_slice),
+            &mut metadata,
+            source_bytes,
+        );
+    }
+    // Keep calls to f(), obj.f() and a nested f() distinct even on one
+    // line. Import and shadow checks still run for positioned identifiers.
+    let script_name = super::ts_receiver::tracks_bindings(file_path)
+        && !metadata.contains_key("call_form")
+        && name_capture.node.kind() == "identifier";
+    if private
+        || script_name
+        || file_path.ends_with(".py")
+        || file_path.ends_with(".go")
+        || file_path.ends_with(".rs")
+        || (metadata.contains_key("call_form")
+            && [".ts", ".tsx", ".js", ".mjs"]
+                .iter()
+                .any(|suffix| file_path.ends_with(suffix)))
+    {
+        if let Some(position) = token_position(name_capture.node, source_bytes) {
+            metadata.insert("call_position".into(), position);
+            if super::ts_receiver::supported(file_path) {
+                super::ts_receiver::registration::annotate(
+                    file_path,
+                    name_capture.node,
+                    source_bytes,
+                    &mut metadata,
                 );
             }
         }
     }
+    // Give unpositioned JS/TS members a distinct occurrence key. Legacy
+    // callers can supply call_form as ordinary metadata, so opt in here.
+    if metadata.contains_key("call_form")
+        && !metadata.contains_key("call_position")
+        && super::ts_receiver::tracks_bindings(file_path)
+    {
+        metadata.insert("script_unpositioned_member".into(), "true".into());
+    }
+    // The enclosing symbol is selected at the start of the expression,
+    // but the source witness must point to the actual method token.
+    let line = if metadata.contains_key("call_position") && metadata.contains_key("call_form") {
+        name_capture.node.start_position().row as u32 + 1
+    } else {
+        line
+    };
     let metadata = (!metadata.is_empty()).then_some(metadata);
 
     edges.push(CodeEdge {
@@ -1037,6 +1246,22 @@ fn extract_call_edges(
         target_name: Some(callee_name),
         metadata,
     });
+}
+
+/// One-based line and zero-based UTF-16 column, as used by LSP clients.
+/// Bound per-token decoding on generated single-line files.
+pub(crate) fn token_position(name: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let point = name.start_position();
+    if point.column > 16 * 1024 {
+        return None;
+    }
+    let end = name.start_byte();
+    let prefix = std::str::from_utf8(&source[end - point.column..end]).ok()?;
+    Some(format!(
+        "{}:{}",
+        point.row + 1,
+        prefix.encode_utf16().count()
+    ))
 }
 
 /// Constructor edges: `new X()` -- caller calls class.
@@ -1066,7 +1291,12 @@ fn extract_constructor_edges(
         line,
         name_capture.node.start_position().column as u32,
     );
-    let target = resolve_node(&class_name, file_path, file_nodes, node_index);
+    let script = super::ts_receiver::supported(file_path);
+    let target = if script {
+        None
+    } else {
+        resolve_node(&class_name, file_path, file_nodes, node_index)
+    };
 
     let source_id = caller
         .map(|c| c.id.clone())
@@ -1077,6 +1307,15 @@ fn extract_constructor_edges(
 
     let mut metadata = HashMap::new();
     metadata.insert("constructor".to_string(), "true".to_string());
+    if script {
+        metadata.insert("call_form".into(), "construct".into());
+        if caller.is_some_and(|n| script_callback(name_capture.node, n)) {
+            metadata.insert("call_scope".into(), "script_callback".into());
+        }
+        if let Some(p) = token_position(name_capture.node, source_bytes) {
+            metadata.insert("call_position".into(), p);
+        }
+    }
 
     edges.push(CodeEdge {
         source: source_id,
@@ -1441,6 +1680,98 @@ fn find_enclosing_node(file_nodes: &[CodeNode], line: u32, column: u32) -> Optio
     best
 }
 
+/// When a callback lacks a separate symbol, its calls can still be
+/// inspected under the enclosing source owner. Never jump into its body
+/// when looking for a direct calls path. An assigned arrow/function can
+/// itself be the owner (a declarator, field or property assignment).
+fn script_callback(call: tree_sitter::Node<'_>, owner: &CodeNode) -> bool {
+    let owns = |node: tree_sitter::Node<'_>| {
+        let start = node.start_position();
+        let end = node.end_position();
+        (start.row as u32 + 1, start.column as u32) == (owner.start_line, owner.start_column)
+            && (end.row as u32 + 1, end.column as u32) == (owner.end_line, owner.end_column)
+    };
+    let mut cur = call;
+    while let Some(p) = cur.parent() {
+        if owns(p) {
+            return false;
+        }
+        match p.kind() {
+            "arrow_function" | "function_expression" | "generator_function" => {
+                let mut value = p;
+                while let Some(wrapper) = value.parent() {
+                    if !matches!(wrapper.kind(), "parenthesized_expression" | "as_expression") {
+                        break;
+                    }
+                    value = wrapper;
+                }
+                return !value.parent().is_some_and(|binding| {
+                    owns(binding)
+                        && match binding.kind() {
+                            "variable_declarator"
+                            | "field_definition"
+                            | "public_field_definition" => {
+                                binding.child_by_field_name("value") == Some(value)
+                            }
+                            "assignment_expression" => {
+                                binding.child_by_field_name("right") == Some(value)
+                            }
+                            _ => false,
+                        }
+                });
+            }
+            "method_definition" | "function_declaration" | "generator_function_declaration" => {
+                return true
+            }
+            _ => cur = p,
+        }
+    }
+    false
+}
+
+// Default values run when a function is defined. An inner lambda or
+// generator may never run. Retain the token with its lexical owner, but
+// keep these out of chains through the owner's executable body.
+fn python_call_scope(mut child: tree_sitter::Node<'_>, owner: &CodeNode) -> Option<&'static str> {
+    while let Some(parent) = child.parent() {
+        match parent.kind() {
+            "lambda" | "generator_expression" => return Some("python_deferred"),
+            "function_definition" => {
+                let starts_here = |n: tree_sitter::Node<'_>| {
+                    let p = n.start_position();
+                    (p.row as u32 + 1, p.column as u32) == (owner.start_line, owner.start_column)
+                };
+                if !starts_here(parent)
+                    && !parent
+                        .parent()
+                        .is_some_and(|p| p.kind() == "decorated_definition" && starts_here(p))
+                {
+                    return Some("python_deferred");
+                }
+                return (parent.child_by_field_name("body") != Some(child))
+                    .then_some("python_signature");
+            }
+            "decorator" | "class_definition" | "type_alias_statement" => {
+                return Some("python_definition")
+            }
+            _ => child = parent,
+        }
+    }
+    None
+}
+
+fn in_go_literal(node: tree_sitter::Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "func_literal" => return true,
+            "function_declaration" | "method_declaration" => return false,
+            _ => current = parent.parent(),
+        }
+    }
+    false
+}
+
 /// JS/TS callbacks have lexical scope even when they have no symbol name.
 fn has_function_ancestor(node: &tree_sitter::Node) -> bool {
     let mut current = node.parent();
@@ -1492,38 +1823,80 @@ fn rust_item_source(node: &tree_sitter::Node, source_bytes: &[u8]) -> String {
     attributes.join("\n")
 }
 
+// tree-sitter-rust 0.23 models a unit type on the left of a where
+// predicate as a tuple containing one missing type identifier. Accept
+// precisely that shape. A recovery anywhere else invalidates this impl.
+fn complete_impl(owner: tree_sitter::Node<'_>, src: &[u8]) -> bool {
+    if !owner.has_error() {
+        return true;
+    }
+    let mut pending = vec![owner];
+    let mut saw_unit = false;
+    while let Some(n) = pending.pop() {
+        if n.is_error() {
+            return false;
+        }
+        if n.is_missing() {
+            let Some(tuple) = n.parent() else {
+                return false;
+            };
+            let Some(pred) = tuple.parent() else {
+                return false;
+            };
+            if n.kind() != "type_identifier"
+                || tuple.kind() != "tuple_type"
+                || tuple.named_child_count() != 1
+                || tuple.child_count() != 3
+                || tuple.utf8_text(src) != Ok("()")
+                || pred.kind() != "where_predicate"
+                || pred.child_by_field_name("left") != Some(tuple)
+                || pred
+                    .child_by_field_name("bounds")
+                    .is_none_or(|b| b.has_error())
+            {
+                return false;
+            }
+            saw_unit = true;
+        } else {
+            pending.extend(n.children(&mut n.walk()).filter(|k| k.has_error()));
+        }
+    }
+    saw_unit
+}
+
 /// Only direct methods of a syntactically complete impl have membership.
 fn rust_impl_membership(
     node: &tree_sitter::Node,
     source_bytes: &[u8],
-    owners: &mut HashMap<usize, Arc<RustImplMembership>>,
+    owners: &mut HashMap<usize, Option<Arc<RustImplMembership>>>,
 ) -> Option<Arc<RustImplMembership>> {
     if node.kind() != "function_item" {
         return None;
     }
     let body = node.parent()?;
     let owner = body.parent()?;
-    if body.kind() != "declaration_list" || owner.kind() != "impl_item" || owner.has_error() {
+    if body.kind() != "declaration_list" || owner.kind() != "impl_item" {
         return None;
     }
-    let receiver = owner.child_by_field_name("type")?;
-    Some(
-        owners
-            .entry(owner.id())
-            .or_insert_with(|| {
-                Arc::new(RustImplMembership {
-                    receiver: node_text(&receiver, source_bytes),
-                    trait_name: owner
-                        .child_by_field_name("trait")
-                        .map(|trait_node| node_text(&trait_node, source_bytes)),
-                    start_line: owner.start_position().row as u32 + 1,
-                    start_column: owner.start_position().column as u32,
-                    end_line: owner.end_position().row as u32 + 1,
-                    end_column: owner.end_position().column as u32,
-                })
-            })
-            .clone(),
-    )
+    owners
+        .entry(owner.id())
+        .or_insert_with(|| {
+            if !complete_impl(owner, source_bytes) {
+                return None;
+            }
+            let receiver = owner.child_by_field_name("type")?;
+            Some(Arc::new(RustImplMembership {
+                receiver: node_text(&receiver, source_bytes),
+                trait_name: owner
+                    .child_by_field_name("trait")
+                    .map(|trait_node| node_text(&trait_node, source_bytes)),
+                start_line: owner.start_position().row as u32 + 1,
+                start_column: owner.start_position().column as u32,
+                end_line: owner.end_position().row as u32 + 1,
+                end_column: owner.end_position().column as u32,
+            }))
+        })
+        .clone()
 }
 
 /// Return the lexical Rust module path without changing the public raw name.
@@ -1552,8 +1925,7 @@ fn extract_documentation(node: &tree_sitter::Node, source_bytes: &[u8]) -> Optio
     if let Some(prev) = node.prev_named_sibling() {
         let kind = prev.kind();
         if kind == "comment" || kind == "line_comment" || kind == "block_comment" {
-            let text = node_text(&prev, source_bytes);
-            return Some(clean_comment(&text));
+            return Some(clean_comment(prev.utf8_text(source_bytes).ok()?));
         }
     }
 
@@ -1586,7 +1958,8 @@ fn extract_documentation(node: &tree_sitter::Node, source_bytes: &[u8]) -> Optio
 fn node_text(node: &tree_sitter::Node, source_bytes: &[u8]) -> String {
     let start = node.start_byte();
     let end = node.end_byte();
-    // Safety: tree-sitter guarantees valid UTF-8 byte ranges for text nodes.
+    // Lua identity captures are checked before extraction. Bodies and comments
+    // use utf8_text directly so unrepresentable excerpts are never retained.
     String::from_utf8_lossy(&source_bytes[start..end]).into_owned()
 }
 
@@ -1689,6 +2062,19 @@ mod tests {
         let parser = CodeParser::new();
         let tree = parser.parse(source, language).expect("parse failed");
         Extractor::extract_nodes(&tree, file_path, language, source).expect("extract failed")
+    }
+
+    #[test]
+    fn deeply_nested_callable_assignments_keep_the_entire_qualified_name() {
+        let tail = ".a".repeat(10_000);
+        let name = format!("app{tail}.submit");
+        let source = format!(
+            "app['dynamic']{tail}.ignore = function () {{}};\n{name} = async function () {{}};"
+        );
+        let nodes = parse_and_extract_nodes_file(&source, Language::JavaScript, "tree.js");
+        let submit = nodes.iter().find(|node| node.name == "submit").unwrap();
+        assert_eq!(submit.qualified_name.as_deref(), Some(name.as_str()));
+        assert!(!nodes.iter().any(|node| node.name == "ignore"));
     }
 
     fn parse_and_extract_edges(
@@ -1911,6 +2297,28 @@ def greet(name):
         let func = nodes.iter().find(|n| n.name == "greet");
         assert!(func.is_some(), "should find greet function");
         assert_eq!(func.unwrap().kind, NodeKind::Function);
+    }
+
+    #[test]
+    fn python_module_imports_use_the_declared_package_and_parent_depth() {
+        let source = "import app.base as b, app.tools\nfrom ..base import Client, other\nfrom . import peer\nfrom ...bad import named\nfrom ....past.root import X\n";
+        let edges =
+            parse_and_extract_edges_file(source, Language::Python, &[], "src/app/sub/use.py");
+        let mut modules: Vec<_> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Imports)
+            .map(|e| (e.line, e.target.as_str()))
+            .collect();
+        modules.sort_unstable();
+        assert_eq!(
+            modules,
+            vec![
+                (1, "module:app.base"),
+                (1, "module:app.tools"),
+                (2, "module:app.base"),
+                (3, "module:app.sub")
+            ]
+        );
     }
 
     #[test]

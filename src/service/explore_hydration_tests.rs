@@ -124,6 +124,7 @@ fn assert_related_parity(
             &hashes,
             &mut actual_sources,
             &mut actual_gaps,
+            2,
         )
         .unwrap();
     let expected = facts
@@ -178,6 +179,66 @@ fn assert_related_parity(
         assert_eq!(actual_text, expected_text, "related render budget {budget}");
     }
     (actual, catalog)
+}
+
+#[test]
+fn orientation_loads_only_map_files_and_follows_external_destinations() {
+    let mut inputs = vec![
+        (
+            "index.ts".to_owned(),
+            "export const version = 1;\n".to_owned(),
+        ),
+        ("README.md".into(), "# Example\n".into()),
+    ];
+    for i in 1..=18 {
+        inputs.push((
+            format!("z{i:02}.ts"),
+            format!("export function item{i}() {{ return {i}; }}\n"),
+        ));
+    }
+    let refs: Vec<_> = inputs
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    let (_root, _state, facts) = fixture(&refs);
+    let all = facts.store.get_all_nodes().unwrap();
+    let mut locators = BTreeSet::new();
+    let mut edges = Vec::new();
+    for i in 5..=18 {
+        let target = all.iter().find(|n| n.name == format!("item{i}")).unwrap();
+        let mut edge = call("entry", &target.id, "index.ts", i, None, false);
+        edge.kind = EdgeKind::Imports;
+        edges.push(edge);
+        locators.insert(format!("index.ts:{i} -> {}", target.file_path));
+    }
+    facts.store.upsert_edges(&edges).unwrap();
+    let hashes = facts.store.get_file_hashes().unwrap();
+    let files = hashes.keys().cloned().collect();
+    let mut catalog = NodeCatalog::default();
+    let mut output = String::new();
+    facts
+        .orientation_excerpts(
+            &mut catalog,
+            &files,
+            &hashes,
+            &mut HashMap::new(),
+            &mut output,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert!(catalog.loaded_files.contains("index.ts"));
+    assert!(catalog.hydrated_rows < all.len());
+    assert!(!catalog.loaded_files.contains("z18.ts"));
+    let lines: Vec<_> = output.lines().filter(|s| s.contains(" -> ")).collect();
+    assert_eq!(
+        lines,
+        locators
+            .iter()
+            .take(12)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    assert!(output.contains("... more imports omitted."));
 }
 
 #[test]
@@ -248,7 +309,7 @@ fn complete_orientation_catalog_preserves_order_and_never_rehydrates_frontier_fi
     let mut output = String::new();
     let seeds = facts
         .orientation_excerpts(
-            &catalog.nodes,
+            &mut catalog,
             &files,
             &hashes,
             &mut sources,
@@ -274,6 +335,7 @@ fn complete_orientation_catalog_preserves_order_and_never_rehydrates_frontier_fi
             &hashes,
             &mut sources,
             &mut gaps,
+            2,
         )
         .unwrap();
     assert!(related
@@ -770,7 +832,7 @@ impl CodeFacts {
             )?
         } else {
             self.orientation_excerpts(
-                &nodes,
+                &mut NodeCatalog::from_all_nodes(nodes.clone()),
                 &scoped_files,
                 &hashes,
                 &mut sources,

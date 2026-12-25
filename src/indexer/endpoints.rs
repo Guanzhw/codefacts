@@ -6,6 +6,7 @@
 //! anchored to Tree-sitter call/annotation nodes so query-parameter access such
 //! as `searchParams.get(...)` is never mistaken for an HTTP route.
 
+pub(crate) mod python;
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
@@ -35,6 +36,7 @@ pub fn extract_endpoints(
         }
         // Spring mappings are annotation syntax rather than calls, but are
         // still extracted from an AST annotation node instead of a raw line.
+        Language::Python => python::collect(tree, source, &mut routes),
         Language::Java => collect_java_routes(tree.root_node(), source.as_bytes(), &mut routes),
         _ => {}
     }

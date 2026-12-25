@@ -19,7 +19,62 @@ fn eval_fixture_preserves_source_backed_facts_with_a_generous_performance_budget
     );
     assert_eq!(map["indexed_files"], 11);
     assert!(map["symbols"].as_u64().unwrap_or_default() >= 86);
-    assert!(map["relationships"].as_u64().unwrap_or_default() >= 362);
+    // A total alone let false imports compensate for missing calls. Check
+    // each family independently, including which exports each import names.
+    let db = rusqlite::Connection::open(temporary.path().join("external.sqlite")).unwrap();
+    let count = |kind: &str| {
+        db.query_row("SELECT count(*) FROM edges WHERE type=?1", [kind], |row| {
+            row.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    assert!(count("calls") >= 87);
+    assert!(count("contains") >= 25);
+    assert!(count("references") >= 30);
+    // 25 raw module occurrences plus exactly 133 selected declarations
+    // and members. The 70 former off-clause links are false dependencies.
+    assert_eq!(count("imports"), 158);
+    let mut stmt = db
+        .prepare(
+            "SELECT e.file_path,e.line,n.name,n.qualified_name FROM edges e
+         JOIN nodes n ON e.target_id=n.id WHERE e.type='imports'",
+        )
+        .unwrap();
+    let bindings = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, usize>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(bindings.len(), 133);
+    // This fixture uses one named import per line without aliases.
+    for (path, line, name, qualified) in bindings {
+        let source = std::fs::read_to_string(repository.join(&path)).unwrap();
+        let clause = source
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .split_once('{')
+            .unwrap()
+            .1
+            .split_once('}')
+            .unwrap()
+            .0;
+        let owner = qualified
+            .as_deref()
+            .and_then(|s| s.split_once('.'))
+            .map_or(name.as_str(), |(owner, _)| owner);
+        assert!(
+            clause.split(',').any(|n| n.trim() == owner),
+            "{path}:{line} imports {clause}, unrelated {name}"
+        );
+    }
 
     let search = facts.search("AuthService", None).expect("search fixture");
     assert!(search["results"].as_array().is_some_and(|results| {

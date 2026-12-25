@@ -10,8 +10,8 @@ use serde_json::{json, Map, Value};
 use crate::error::{CodeFactsError, Result};
 use crate::presentation::Format;
 use crate::service::{
-    CodeFactsRegistry, ExpandSection, ExploreOptions, ExploreRead, ImpactOptions, SearchDetail,
-    SymbolScope,
+    CodeFactsRegistry, DefinitionQuery, ExpandSection, ExploreOptions, ExploreRead, ImpactOptions,
+    SearchDetail, SymbolScope,
 };
 use crate::types::NodeKind;
 
@@ -126,11 +126,15 @@ fn handle_request(
             "capabilities": { "tools": {} },
             "serverInfo": server_info()
         }),
-        Some("tools/list") => json!({
-            "tools": tool_definitions(tools, projects.requires_repository_root()),
-            "ttlMs": TOOL_LIST_CACHE_TTL_MS,
-            "cacheScope": TOOL_LIST_CACHE_SCOPE
-        }),
+        Some("tools/list") => {
+            let mut listing = json!({
+                "ttlMs": TOOL_LIST_CACHE_TTL_MS,
+                "cacheScope": TOOL_LIST_CACHE_SCOPE
+            });
+            listing["tools"] =
+                Value::Array(tool_definitions(tools, projects.requires_repository_root()));
+            listing
+        }
         Some("tools/call") => match call_tool(projects, request.get("params"), tools) {
             Ok(value) => value,
             Err(error) => tool_error(&error.to_string()),
@@ -143,7 +147,11 @@ fn handle_request(
         ProtocolEra::Legacy => response,
         ProtocolEra::Modern => complete_result(response),
     };
-    id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": response }))
+    id.map(|id| {
+        let mut envelope = json!({"jsonrpc":"2.0","id":id});
+        envelope["result"] = response;
+        envelope
+    })
 }
 
 fn select_protocol(request: &Value) -> ProtocolSelection {
@@ -279,8 +287,109 @@ fn call_tool(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let line = if arguments.contains_key("line") {
+        if !matches!(name, "expand" | "impact") {
+            return Err(CodeFactsError::Mcp(
+                "'line' is supported only by expand and impact".into(),
+            ));
+        }
+        required_string(&arguments, "file_path").map_err(|_| {
+            CodeFactsError::Mcp("'line' requires a non-empty 'file_path' (CLI --file)".into())
+        })?;
+        optional_line(&arguments, "line")?
+    } else {
+        None
+    };
     if name == "explore" {
         let repository_root = optional_string(&arguments, "repository_root")?;
+        if arguments.contains_key("route") {
+            if arguments.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "route" | "repository_root" | "path_prefix" | "max_bytes"
+                )
+            }) {
+                return Err(CodeFactsError::Mcp(
+                    "route only accepts path_prefix, max_bytes and repository_root".into(),
+                ));
+            }
+            let query = required_string(&arguments, "route")?;
+            let prefix = optional_string(&arguments, "path_prefix")?;
+            let budget = optional_positive_integer(&arguments, "max_bytes")?;
+            let text = projects
+                .project(repository_root)?
+                .routes(query, prefix, budget)?;
+            return Ok(json!({"content":[{"type":"text","text":text}],"isError":false}));
+        }
+        let check_calls = match arguments.get("check_calls") {
+            None => false,
+            Some(Value::Bool(b))
+                if arguments.contains_key("patch") || arguments.contains_key("changes") =>
+            {
+                *b
+            }
+            _ => {
+                return Err(CodeFactsError::Mcp(
+                    "check_calls is a boolean for changes or patch only".into(),
+                ))
+            }
+        };
+        if arguments.contains_key("changes") {
+            if arguments.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "changes" | "path_prefix" | "max_bytes" | "repository_root" | "check_calls"
+                )
+            }) || required_string(&arguments, "changes")? != "HEAD"
+            {
+                return Err(CodeFactsError::Mcp("changes requires HEAD with optional path_prefix, check_calls, max_bytes and repository_root".into()));
+            }
+            let scope = optional_string(&arguments, "path_prefix")?;
+            let budget = optional_positive_integer(&arguments, "max_bytes")?;
+            let text =
+                projects
+                    .project(repository_root)?
+                    .explore_head(scope, budget, check_calls)?;
+            return Ok(json!({"content":[{"type":"text","text":text}],"isError":false}));
+        }
+        if arguments.contains_key("patch") {
+            if arguments.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "patch" | "repository_root" | "max_bytes" | "check_calls"
+                )
+            }) {
+                return Err(CodeFactsError::Mcp(
+                    "patch only accepts max_bytes, check_calls and repository_root".into(),
+                ));
+            }
+            let patch = required_string(&arguments, "patch")?;
+            let budget = optional_positive_integer(&arguments, "max_bytes")?;
+            let text =
+                projects
+                    .project(repository_root)?
+                    .explore_patch(patch, budget, check_calls)?;
+            return Ok(json!({"content":[{"type":"text","text":text}],"isError":false}));
+        }
+        if arguments.contains_key("name") {
+            if arguments.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "name" | "repository_root" | "path_prefix" | "max_bytes"
+                )
+            }) {
+                return Err(CodeFactsError::Mcp(
+                    "name only accepts path_prefix, max_bytes and repository_root".into(),
+                ));
+            }
+            let name = required_string(&arguments, "name")?;
+            let prefix = optional_string(&arguments, "path_prefix")?;
+            let budget = optional_positive_integer(&arguments, "max_bytes")?;
+            let text = projects
+                .project(repository_root)?
+                .explore_name(name, prefix, budget)?;
+            return Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false }));
+        }
         if let Some(value) = arguments.get("state_fields") {
             if arguments.keys().any(|key| {
                 !matches!(
@@ -357,6 +466,15 @@ fn call_tool(
         })?;
         return Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false }));
     }
+    let list_only = match (name, arguments.get("test_listing")) {
+        (_, None) => false,
+        ("impact", Some(Value::Bool(enabled))) if !arguments.contains_key("symbol") => *enabled,
+        _ => {
+            return Err(CodeFactsError::Mcp(
+                "test_listing must be a boolean with a file-only impact target".into(),
+            ))
+        }
+    };
     let limit = optional_limit(&arguments)?;
     let format = match optional_string(&arguments, "format")? {
         Some("compact") => Format::Compact,
@@ -404,34 +522,161 @@ fn call_tool(
         ),
         "expand" => {
             let section = optional_string(&arguments, "section")?.unwrap_or("all");
+            let cursor = optional_string(&arguments, "cursor")?;
+            let query = DefinitionQuery {
+                symbol: required_string(&arguments, "symbol")?,
+                file_path: optional_string(&arguments, "file_path")?,
+                line,
+            };
+            let path = arguments.contains_key("to")
+                || arguments.contains_key("to_file_path")
+                || arguments.contains_key("to_line");
+            if section == "checked_callees" {
+                if path || arguments.contains_key("cursor") {
+                    return Err(CodeFactsError::Mcp(
+                        "checked_callees takes neither a destination nor a cursor.".into(),
+                    ));
+                }
+                return Ok(tool_result(
+                    facts.checked_callees(query, limit, format)?,
+                    format,
+                ));
+            }
             let section = ExpandSection::parse(section)
                 .ok_or_else(|| CodeFactsError::Mcp("Invalid expand section".into()))?;
-            let cursor = optional_string(&arguments, "cursor")?;
+            if path {
+                let symbol = required_string(&arguments, "to")?;
+                if cursor.is_some() || section != ExpandSection::All {
+                    return Err(CodeFactsError::Mcp(
+                        "A call path takes neither a section filter nor a cursor.".into(),
+                    ));
+                }
+                let file_path = optional_string(&arguments, "to_file_path")?;
+                let line = optional_line(&arguments, "to_line")?;
+                if line.is_some() && file_path.is_none() {
+                    return Err(CodeFactsError::Mcp(
+                        "'to_line' requires 'to_file_path'".into(),
+                    ));
+                }
+                let dest = DefinitionQuery {
+                    symbol,
+                    file_path,
+                    line,
+                };
+                return Ok(tool_result(
+                    facts.expand_path(query, dest, limit, format)?,
+                    format,
+                ));
+            }
             let result =
                 if format == Format::Full && section == ExpandSection::All && cursor.is_none() {
-                    facts.expand(
-                        required_string(&arguments, "symbol")?,
-                        optional_string(&arguments, "file_path")?,
-                        limit,
-                    )
+                    facts.expand_at(query, limit)
                 } else {
-                    facts.expand_page_with_format(
-                        required_string(&arguments, "symbol")?,
-                        optional_string(&arguments, "file_path")?,
-                        section,
-                        cursor,
-                        limit,
-                        format,
-                    )
+                    facts.expand_page_at(query, section, cursor, limit, format)
                 }?;
             return Ok(tool_result(result, format));
         }
-        "impact" => facts.impact(ImpactOptions {
-            symbol: required_string(&arguments, "symbol")?,
-            file_path: optional_string(&arguments, "file_path")?,
-            max_depth: optional_positive_integer(&arguments, "max_depth")?,
-            limit,
-        }),
+        "impact" if arguments.contains_key("file_paths") || arguments.contains_key("changes") => {
+            let explicit = arguments.contains_key("file_paths");
+            let selector = if explicit { "file_paths" } else { "changes" };
+            if arguments.keys().any(|k| {
+                k != selector
+                    && (explicit || k != "path_prefix")
+                    && !matches!(
+                        k.as_str(),
+                        "repository_root"
+                            | "limit"
+                            | "cursor"
+                            | "format"
+                            | "max_depth"
+                            | "test_listing"
+                    )
+            }) {
+                return Err(CodeFactsError::Mcp(
+                    "Use file_paths or changes=HEAD alone as target. Only changes accepts path_prefix.".into()));
+            }
+            let files = if explicit {
+                Some(
+                    serde_json::from_value::<Vec<String>>(arguments["file_paths"].clone())
+                        .map_err(|_| {
+                            CodeFactsError::Mcp("file_paths must be an array of paths".into())
+                        })?,
+                )
+            } else {
+                if required_string(&arguments, "changes")? != "HEAD" {
+                    return Err(CodeFactsError::Mcp("changes must be HEAD".into()));
+                }
+                None
+            };
+            facts.batch_impact(
+                files.as_deref(),
+                optional_string(&arguments, "path_prefix")?,
+                optional_positive_integer(&arguments, "max_depth")?,
+                limit,
+                optional_string(&arguments, "cursor")?,
+                list_only,
+            )
+        }
+        "impact" if !arguments.contains_key("symbol") && !arguments.contains_key("file_path") => {
+            return Err(CodeFactsError::Mcp(
+                "impact requires symbol, file_path, file_paths or changes=HEAD".into(),
+            ));
+        }
+        "impact" if arguments.contains_key("path_prefix") => {
+            return Err(CodeFactsError::Mcp(
+                "impact path_prefix requires changes=HEAD".into(),
+            ));
+        }
+        "impact" if !arguments.contains_key("symbol") => {
+            if arguments.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "file_path"
+                        | "repository_root"
+                        | "limit"
+                        | "format"
+                        | "cursor"
+                        | "max_depth"
+                        | "test_listing"
+                )
+            }) {
+                return Err(CodeFactsError::Mcp("file-only impact accepts file_path, max_depth, limit, cursor, test_listing, repository_root and format. Provide symbol for line or detail.".into()));
+            }
+            facts.file_impact(
+                required_string(&arguments, "file_path")?,
+                optional_positive_integer(&arguments, "max_depth")?,
+                limit,
+                optional_string(&arguments, "cursor")?,
+                list_only,
+            )
+        }
+        "impact" if arguments.get("detail").and_then(Value::as_str) == Some("test_paths") => {
+            if arguments.contains_key("cursor") {
+                return Err(CodeFactsError::Mcp(
+                    "test_paths does not accept a cursor. Narrow the symbol or depth.".into(),
+                ));
+            }
+            facts.test_paths(
+                ImpactOptions {
+                    symbol: required_string(&arguments, "symbol")?,
+                    file_path: optional_string(&arguments, "file_path")?,
+                    max_depth: optional_positive_integer(&arguments, "max_depth")?,
+                    limit,
+                },
+                line,
+            )
+        }
+        "impact" => facts.impact_page(
+            ImpactOptions {
+                symbol: required_string(&arguments, "symbol")?,
+                file_path: optional_string(&arguments, "file_path")?,
+                max_depth: optional_positive_integer(&arguments, "max_depth")?,
+                limit,
+            },
+            optional_search_detail(&arguments)? == Some(SearchDetail::Context),
+            optional_string(&arguments, "cursor")?,
+            line,
+        ),
         "path" => facts.path_with_files(
             required_string(&arguments, "from")?,
             optional_string(&arguments, "from_file_path")?,
@@ -450,6 +695,14 @@ fn required_string<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| CodeFactsError::Mcp(format!("'{key}' must be a non-empty string")))
+}
+
+fn optional_line(args: &Map<String, Value>, key: &str) -> Result<Option<u32>> {
+    optional_positive_integer(args, key)?
+        .map(|line| {
+            u32::try_from(line).map_err(|_| CodeFactsError::Mcp(format!("'{key}' is too large")))
+        })
+        .transpose()
 }
 
 fn optional_positive_integer(arguments: &Map<String, Value>, key: &str) -> Result<Option<usize>> {
@@ -570,11 +823,12 @@ fn tool_result(value: Value, format: Format) -> Value {
     // complete serialized result in TextContent. Keep that compatibility
     // payload compact: pretty-printing repeats structural whitespace without
     // adding any source-backed fact.
-    json!({
+    let mut reply = json!({
         "content": [{ "type": "text", "text": text }],
-        "structuredContent": value,
         "isError": false,
-    })
+    });
+    reply["structuredContent"] = value;
+    reply
 }
 
 fn tool_error(message: &str) -> Value {
@@ -610,12 +864,18 @@ fn write_json(output: &mut impl Write, value: Value) -> Result<()> {
 }
 
 fn tool_definitions(tools: ToolProfile, root_required: bool) -> Vec<Value> {
-    vec![
-        json!({
-            "name": "explore",
-            "description": "Orient in an unfamiliar repository, locate implementation from code terms, or read cited source ranges. For Python state changes and cleanup, pair file_path with state_fields to group self.field uses by name. Use definition_names for exact bare or dot-qualified names with locations and whole definitions when space permits. Use call_names for indexed call candidates by spelling with source and scope. Check receiver identity. Use test_terms for tests containing all words, including embedded examples. Omit all selectors for an entry/module map; use query for ranked, source-verified candidates and path_prefix to narrow scope. Complete small definitions are returned when space permits; use reads to batch up to eight ranges when source is incomplete. Text output includes freshness, locations and omissions within max_bytes. Lexical candidates require judgment. Set repository_root for a rootless server.",
-            "inputSchema": schema(json!({
+    tools.names().iter().map(|&name| {
+        let mut tool = match name {
+            "explore" => definition(name, "Orient in an unfamiliar repository, locate implementation from code terms, or read cited source ranges. Use route for Python HTTP handlers and possible test requests by verb and declared pattern. For Python state changes and cleanup, pair file_path with state_fields to group self.field uses by name. Use changes=HEAD for edited functions and their direct static callers in an indexed Git checkout, or patch for a supplied diff. For one identifier, name or a query like 'Who calls send?' shows definitions and possible calls by spelling. Check receivers. A question like 'How does start reach finish?' shows JS/TS or Python definitions and call lines when available. Only a static path links verified steps. For several names, definition_names returns definitions and call_names shows call candidates by spelling. Use test_terms for tests containing all words, including embedded examples. Omit all selectors for an entry/module map; use query for ranked, source-verified candidates and path_prefix to narrow scope. Complete small definitions are returned when space permits; use reads to batch up to eight ranges when source is incomplete. Text output includes freshness, locations and omissions within max_bytes. Lexical candidates require judgment. Set repository_root for a rootless server.",
+            schema(json!({
                 "repository_root": repository_root_schema(),
+                "route": string_schema("Python declaration such as POST /auth/login or GET /items/{item_id}. Literal Flask/Quart, FastAPI and aiohttp decorators with local prefixes. Follows explicit FastAPI include_router imports. Check dynamic prefixes and spelling-only test requests. Optional path_prefix, max_bytes and repository_root only."),
+                "changes":{"type":"string","enum":["HEAD"],"description":"Compare current indexed files (including untracked) to local HEAD in a trusted Git checkout. Uses read-only Git. No staged-only view or deleted bodies. Optional path_prefix, check_calls, max_bytes, repository_root."},
+                "check_calls":{"type":"boolean","description":"For changes or patch, optionally ask installed language servers about sampled Python and JS/TS method calls. Reports exact definition matches separately. Requires a trusted project. Default false."},
+                "patch":{
+                    "type":"string","minLength":1,"maxLength":crate::service::MAX_PATCH_BYTES,
+                    "description":"UTF-8 text from git diff --full-index --no-renames -U0 HEAD -- (1 MiB, 128 files). Shows current function ranges crossing added lines and direct static calls. Deletions have no current range. No Git invocation. Optional check_calls, max_bytes and repository_root."
+                },
                 "test_listing": {
                     "type": "boolean",
                     "description": "With test_terms, return matching names and source ranges only. Default listing budget 9000 bytes."
@@ -635,12 +895,16 @@ fn tool_definitions(tools: ToolProfile, root_required: bool) -> Vec<Value> {
                     "description": "Look up a bare name or exact indexed label like Client.send. A missing label may be unindexed. Includes alternatives without inferring dispatch. Accepts only path_prefix, max_bytes and repository_root alongside definition_names.",
                     "items": {"type":"string","pattern":"^[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$","maxLength":128}
                 },
+                "name": {
+                    "type":"string","pattern":"^[A-Za-z_$][A-Za-z0-9_$]*$","maxLength":128,
+                    "description":"Show indexed definitions and same-spelling call lines together with source. No dispatch inferred. Accepts only path_prefix, max_bytes and repository_root alongside name."
+                },
                 "call_names": {
                     "type": "array", "minItems": 1, "maxItems": 8,
                     "description": "Show indexed call candidates by exact bare name, including unresolved receivers. Optional path_prefix and max_bytes. Omit definition_names, test_terms, query, file_path, start_line and reads.",
-                    "items": {"type":"string","pattern":"^[A-Za-z_][A-Za-z0-9_]*$","maxLength":128}
+                    "items": {"type":"string","pattern":"^[A-Za-z_$][A-Za-z0-9_$]*$","maxLength":128}
                 },
-                "query": string_schema("Task/behavior description or code terms; omit for repository orientation"),
+                "query": string_schema("Task or code terms for ranked source. A filtered single name with indexed hits falls back to name. Omit for repository orientation"),
                 "path_prefix": string_schema("Optional repository-relative file or directory scope"),
                 "file_path": string_schema("Read a known repository-relative indexed source file or package.json/Cargo.toml; omit query/path_prefix"),
                 "start_line": { "type": "integer", "minimum": 1, "description": "Starting line for file_path follow-up, default 1" },
@@ -654,19 +918,15 @@ fn tool_definitions(tools: ToolProfile, root_required: bool) -> Vec<Value> {
                     }), &["file_path"])
                 },
                 "max_bytes": { "type": "integer", "minimum": 2000, "maximum": 32000, "default": 24000, "description": "Total rendered UTF-8 response budget, including source and evidence metadata; not an exact token count" }
-            }), &[]),
-            "annotations": read_only_annotations()
-        }),
-        tool("impact", "Trace bounded static dependents of one confirmed symbol through calls, references, inheritance, implementations and imports; include stored container members. Returns shortest graph-hop distances, witness relationships, test-associated symbols and explicit cutoffs. Separate review sites can show repeated calls, semantic matches and unverified receiver candidates. Use a symbol id or file_path to disambiguate. Results retain extracted static uncertainty and do not establish complete runtime or Go type-system impact.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name, Python Class.method or exact symbol id"), "file_path": string_schema("Optional selected-project-relative disambiguator"), "max_depth": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Maximum static graph hops, including container-member transitions" }, "limit": limit_schema(), "format": { "type": "string", "enum": ["compact","full","markdown"] } }), &["symbol"])),
-        tool("map", "Repository structure, language mix, and symbol counts. Use for an overview; start with search when a symbol or code term is already known. Set repository_root to select a project.", schema(json!({ "repository_root": repository_root_schema() }), &[])),
-        tool("search", "Find source-backed symbols, endpoints, and documentation headings. Start with a known identifier or a short code term; exact symbol names rank first, and FTS words match prefixes joined by AND. For an empty result, shorten to one distinctive term or use ordinary text search to discover an identifier. detail=context includes bounded definition source and direct relationships; use it when investigating behavior to avoid a separate definition read. Narrow with kind/path_prefix/scope. Set repository_root to select a project. Continue pages with next_cursor.", schema(json!({ "query": string_schema("Known identifier or short code terms; FTS requires every word prefix. Full questions and paraphrases may return no matches."), "repository_root": repository_root_schema(), "kind": kind_schema(), "path_prefix": string_schema("Optional selected-project-relative file or directory prefix"), "scope": scope_schema(), "detail": detail_schema(), "context_limit": context_limit_schema(), "cursor": cursor_schema(), "offset": offset_schema(), "limit": limit_schema() }), &["query"])),
-        tool("outline", "List indexed symbols or documentation headings in one selected-project-relative file. Set repository_root to select a project for this call. The default top_level scope excludes local variables; pass scope=all for implementation detail. Optionally filter by kind. Continue with next_cursor to keep all pages on one index snapshot; offset is legacy compatibility only.", schema(json!({ "repository_root": repository_root_schema(), "file_path": string_schema("Selected-project-relative file path"), "kind": kind_schema(), "scope": scope_schema(), "cursor": cursor_schema(), "offset": offset_schema(), "limit": limit_schema() }), &["file_path"])),
-        tool("expand", "Return one symbol definition, a verified bounded definition-source excerpt, static callers, callees, references, and related tests from one selected project. Set repository_root to select a project for this call. When a user-installed supported LSP is available, include separately labeled semantic reference locations. Use a symbol id or add file_path to disambiguate.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name, Python Class.method or exact symbol id"), "file_path": string_schema("Optional selected-project-relative disambiguator"), "limit": limit_schema() }), &["symbol"])),
-        tool("path", "Find the shortest bounded static calls path within one selected project. Set repository_root to select that project; static relationships are not merged across projects. Optional file paths disambiguate duplicate names. A missing path never claims runtime unreachability.", schema(json!({ "repository_root": repository_root_schema(), "from": string_schema("Source symbol name or exact id"), "from_file_path": string_schema("Optional selected-project-relative source disambiguator"), "to": string_schema("Target symbol name or exact id"), "to_file_path": string_schema("Optional selected-project-relative target disambiguator"), "limit": limit_schema() }), &["from", "to"])),
-    ]
-    .into_iter()
-    .filter(|tool| tools.names().contains(&tool["name"].as_str().expect("tool definition name")))
-    .map(|mut tool| {
+            }), &[])),
+            "impact" => tool(name, "Supply a symbol to trace bounded static dependents, shortest witness edges and test-associated symbols. Review sites distinguish semantic references from unverified candidates. For Python, detail=test_paths traces named tests through static calls and optional per-call definition checks. Find dependent tests by file_path, file_paths or changes=HEAD. Trace Go Test functions through static calls, explicit Python imports and relative JS/TS imports, re-exports and literal require. Includes helpers and type imports. Neither mode establishes runtime coverage or complete dispatch.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name, exact ID, Owner.method (Python, Go, JS, TS) or Rust impl Receiver::method / <Receiver as Trait>::method"), "file_path": string_schema("Project-relative file for symbol selection, or changed Go, Python or JS/TS file when symbol is omitted"), "max_depth": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3, "description": "Maximum static hops in symbol or file mode, including container-member transitions for symbols" }, "limit": limit_schema(), "format": { "type": "string", "enum": ["compact","full","markdown"] } }), &[])),
+            "map" => tool(name, "Repository structure, language mix, and symbol counts. Use for an overview; start with search when a symbol or code term is already known. Set repository_root to select a project.", schema(json!({ "repository_root": repository_root_schema() }), &[])),
+            "search" => tool(name, "Find source-backed symbols, endpoints, and documentation headings. Start with a known identifier or a short code term; exact symbol names rank first, and FTS words match prefixes joined by AND. For an empty result, shorten to one distinctive term or use ordinary text search to discover an identifier. detail=context includes bounded definition source and direct relationships; use it when investigating behavior to avoid a separate definition read. Narrow with kind/path_prefix/scope. Set repository_root to select a project. Continue pages with next_cursor.", schema(json!({ "query": string_schema("Known identifier or short code terms; FTS requires every word prefix. Full questions and paraphrases may return no matches."), "repository_root": repository_root_schema(), "kind": kind_schema(), "path_prefix": string_schema("Optional selected-project-relative file or directory prefix"), "scope": scope_schema(), "detail": detail_schema(), "context_limit": context_limit_schema(), "cursor": cursor_schema(), "offset": offset_schema(), "limit": limit_schema() }), &["query"])),
+            "outline" => tool(name, "List indexed symbols or documentation headings in one selected-project-relative file. Set repository_root to select a project for this call. The default top_level scope excludes local variables; pass scope=all for implementation detail. Optionally filter by kind. Continue with next_cursor to keep all pages on one index snapshot; offset is legacy compatibility only.", schema(json!({ "repository_root": repository_root_schema(), "file_path": string_schema("Selected-project-relative file path"), "kind": kind_schema(), "scope": scope_schema(), "cursor": cursor_schema(), "offset": offset_schema(), "limit": limit_schema() }), &["file_path"])),
+            "expand" => tool(name, "Inspect one definition with bounded source, callers, callees, references and related tests. For Go, Rust, Python and JS/TS, section=checked_callees shows static calls, call lines and unresolved counts. Python and JS/TS can include exact local server matches. Supply to for a shortest static call path with locations and short, verified call lines where available. If none is found, Python and JS/TS may show a separate path checked by a local language server, or unverified same-class source lines offline. Set repository_root to select a project for this call. When a user-installed supported LSP is available, include separately labeled semantic reference locations. Use a symbol id or add file_path to disambiguate.", schema(json!({ "repository_root": repository_root_schema(), "symbol": string_schema("Symbol name, exact ID, Owner.method (Python, Go, JS, TS) or Rust impl Receiver::method / <Receiver as Trait>::method"), "file_path": string_schema("Optional selected-project-relative disambiguator"), "limit": limit_schema() }), &["symbol"])),
+            "path" => tool(name, "Find a shortest bounded static call path in one project with locations and short, verified call lines where available. Python and JS/TS can also show a separate path checked by a local language server, or unverified same-class source lines offline. Set repository_root to select that project; static relationships are not merged across projects. Optional file paths disambiguate duplicate names. A missing path never claims runtime unreachability.", schema(json!({ "repository_root": repository_root_schema(), "from": string_schema("Source symbol name or exact id"), "from_file_path": string_schema("Optional selected-project-relative source disambiguator"), "to": string_schema("Target symbol name or exact id"), "to_file_path": string_schema("Optional selected-project-relative target disambiguator"), "limit": limit_schema() }), &["from", "to"])),
+            _ => unreachable!("invalid MCP tool in profile"),
+        };
         if root_required {
             let schema = &mut tool["inputSchema"];
             schema["required"].as_array_mut().expect("required array").push(json!("repository_root"));
@@ -682,18 +942,69 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
         "type": "string", "enum": ["compact", "full", "markdown"], "default": "markdown",
         "description": "markdown (default) returns readable text with source locations, relationship certainty and continuations. compact returns JSON with shared evidence and anchors; full returns nested JSON facts. Both JSON formats include structuredContent."
     });
+    if matches!(name, "expand" | "impact") {
+        input_schema["properties"]["line"] = json!({
+            "type":"integer", "minimum":1, "maximum":u32::MAX,
+            "description":"With file_path, select a declaration whose current indexed range contains this 1-based line. Never picks the nearest match. Omit for name-only lookup."
+        });
+        input_schema["dependentRequired"] = json!({"line":["file_path"]});
+    }
+    if name == "impact" {
+        // Some hosts reject top-level anyOf for MCP tools. State the same
+        // contract as a conditional and still enforce it in call_tool.
+        input_schema["properties"]["limit"] = json!({"type":"integer","minimum":1,"maximum":250,"default":20,"description":"20 by default. Up to 50 for symbol impact. For file queries request up to 250 test files with supporting paths, also bounded by response size."});
+        input_schema["properties"]["test_listing"] = json!({"type":"boolean","description":"File impact only. Return test paths without call or import chains. To inspect this page omit test_listing and pass evidence_cursor as cursor. Full pages may be shorter."});
+        input_schema["properties"]["file_paths"] = json!({"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Indexed Go, Python and JS/TS files. Shortest call paths per Go test function or import paths per test file for each reachable change. Changed test files include themselves at distance zero."});
+        input_schema["properties"]["changes"] = json!({"type":"string","enum":["HEAD"],"description":"Compare current indexed files (including untracked) to local Git HEAD. Trace tests for up to 32 changed Go, Python and JS/TS files. Deleted bodies skipped. Trusted checkouts only."});
+        input_schema["properties"]["path_prefix"]=string_schema("Only with changes=HEAD. Restrict changed files, keeping test paths outside the prefix.");
+        input_schema["if"] = json!({"required":["file_path"]});
+        input_schema["else"] = json!({"if":{"required":["file_paths"]},"else":{"if":{"required":["changes"]},"else":{"required":["symbol"]}}});
+        input_schema["dependentSchemas"] = json!({
+            "symbol":{"properties":{"limit":{"maximum":50},"test_listing":false}},
+            "detail":{"if":{"properties":{"detail":{"const":"test_paths"}}},"then":{"properties":{"cursor":false}}},
+            "file_paths":{"properties":{"symbol":false,"file_path":false,"changes":false}},
+            "changes":{"properties":{"symbol":false,"file_path":false,"file_paths":false}}
+        });
+        input_schema["dependentRequired"] =
+            json!({"line":["file_path","symbol"],"detail":["symbol"],"path_prefix":["changes"]});
+        input_schema["properties"]["cursor"] = json!({"type":"string","minLength":1,
+        "description":"For a file, file list or HEAD pass next_cursor for more tests. With a symbol pass review.file_cursor to continue file-scoped static calls, review.next_cursor for JS/TS definition checks or conditional sites, or direct_calls.next_cursor for ambiguous Go/Rust static calls or Python and JS/TS checks. Use one cursor verbatim with the same target. Symbol follow-up pages omit traversal and tests. Restart after source changes."});
+        input_schema["properties"]["detail"] = json!({
+            "type":"string","enum":["facts","context","test_paths"],"default":"facts",
+            "description":"test_paths shows test_* entry points for a Python method or function, with bounded call chains. No runner or coverage. Up to 50 results without a cursor. Limited search may miss tests. context shows bounded method receiver syntax in Python, JS/TS, Go and Rust. With only a name it can group direct calls by declaration across files. Match target_id to matches[].id. Python may show nearby isinstance assertions, assignments and conditional sites. For a selected JS/TS method the first page may show other definitions found by the language server and calls back to the selection inside those methods. Arguments are elided. Verify dispatch."
+        });
+    }
     if name == "expand" {
+        input_schema["properties"]["to"]=string_schema("Destination name, qualified method or exact ID. Each step can include a verified call_source line. Look for a static call path, plus a separate Python or JS/TS definition check if no path is found. Omit cursor and section filters. Missing paths do not exclude runtime calls.");
+        input_schema["properties"]["to_file_path"] =
+            string_schema("Repository-relative file of the destination.");
+        input_schema["properties"]["to_line"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX,"description":"1-based line inside the destination declaration."});
+        input_schema["dependentRequired"]["to_file_path"] = json!(["to"]);
+        input_schema["dependentRequired"]["to_line"] = json!(["to", "to_file_path"]);
+        input_schema["dependentSchemas"]["section"] = json!({
+            "if":{"properties":{"section":{"const":"checked_callees"}}},
+            "then":{"properties":{"cursor":false,"to":false,"to_file_path":false,"to_line":false}}
+        });
         input_schema["properties"]["section"] = json!({
-            "type": "string", "enum": ["all", "callers", "callees", "inbound", "outbound", "tests", "semantic"], "default": "all",
-            "description": "all includes definition source and relationship sections. A selected section returns only that part. Compact and Markdown expand are bounded to 16384 rendered text bytes; next maps remaining section names to cursors. Continue with the same symbol, section and format. Pass the cursor verbatim from next; programmable clients should read structuredContent.next[section] for JSON or extract the matching Markdown next line instead of retyping it."
+            "type": "string", "enum": ["all", "callers", "callees", "checked_callees", "inbound", "outbound", "tests", "semantic"], "default": "all",
+            "description": "all includes definition source and relationship sections. A selected section returns only that part. With file_path, callees and checked_callees may show calls for multiple Go or Rust methods while retaining ambiguous status. Check each from ID. checked_callees selects functions and methods. Go and Rust use static bindings. Python and JS/TS can check up to 64 candidate sites. No cursor. Semantic evidence cannot show runtime dispatch. Compact and Markdown expand are bounded to 16384 rendered text bytes; next maps remaining section names to cursors. Continue with the same symbol, section and format. Pass the cursor verbatim from next; programmable clients should read structuredContent.next[section] for JSON or extract the matching Markdown next line instead of retyping it."
         });
         input_schema["properties"]["cursor"] = cursor_schema();
         input_schema["properties"]["limit"] = json!({
             "type": "integer", "minimum": 1, "maximum": 50,
-            "description": "Maximum entries per section (default 20, max 50); Compact and Markdown may return fewer to fit the total byte budget."
+            "description": "Maximum entries per section or nodes in a path (default 20, max 50). Compact and Markdown may return fewer section entries to fit the budget."
         });
     }
-    json!({ "name": name, "description": description, "inputSchema": input_schema, "annotations": read_only_annotations() })
+    definition(name, description, input_schema)
+}
+
+// Move the already built JSON into its envelope. json! converts embedded
+// values through to_value, duplicating the full schema or source payload.
+fn definition(name: &str, description: &str, input_schema: Value) -> Value {
+    let mut item =
+        json!({"name":name,"description":description,"annotations":read_only_annotations()});
+    item["inputSchema"] = input_schema;
+    item
 }
 
 fn read_only_annotations() -> Value {
@@ -701,7 +1012,9 @@ fn read_only_annotations() -> Value {
 }
 
 fn schema(properties: Value, required: &[&str]) -> Value {
-    json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+    let mut object = json!({"type":"object","required":required,"additionalProperties":false});
+    object["properties"] = properties;
+    object
 }
 
 fn string_schema(description: &str) -> Value {
@@ -743,6 +1056,28 @@ fn context_limit_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_envelopes_preserve_the_exact_content_and_id() {
+        let mut registry =
+            CodeFactsRegistry::open_with_lsp(None, None, crate::lsp::LspMode::Off).unwrap();
+        for profile in [ToolProfile::Default, ToolProfile::Explore, ToolProfile::All] {
+            let request = json!({"id":"abc\\xyz多行\n☃","jsonrpc":"2.0","method":"tools/list"});
+            let response = handle_request(&mut registry, request.clone(), profile).unwrap();
+            assert_eq!(response["id"], request["id"]);
+            assert_eq!(
+                response["result"]["tools"],
+                json!(tool_definitions(profile, true))
+            );
+        }
+        let data = json!({"items":[42, false, null, "💡\n\"quoted\"\\", {"nested": "中"}]});
+        let reply = tool_result(data.clone(), Format::Full);
+        assert_eq!(reply["structuredContent"], data);
+        let as_text: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(as_text, data);
+        assert_eq!(complete_result(reply)["structuredContent"], data);
+    }
 
     #[test]
     fn page_arguments_validate_without_silent_coercion() {

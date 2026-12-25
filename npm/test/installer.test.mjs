@@ -106,6 +106,7 @@ test('detects an existing agent configuration or an available agent executable',
 
   const agents = await installer.detectAgents({
     homeDirectory,
+    env: {},
     commandAvailable: async (command) => command === 'gemini',
   });
   const byId = Object.fromEntries(agents.map((agent) => [agent.id, agent]));
@@ -124,6 +125,7 @@ test('plans and applies direct agent configurations with the automatic update la
 
   const plans = await installer.prepareInstall(['codex', 'opencode', 'cursor', 'gemini'], {
     homeDirectory,
+    env: {},
     platform: 'linux',
   });
   assert.deepEqual(plans.map((plan) => plan.agentId), ['codex', 'opencode', 'cursor', 'gemini']);
@@ -154,6 +156,7 @@ test('uses the Claude Code CLI only after it is selected', async (context) => {
   const homeDirectory = await temporaryHome(context);
   const plans = await installer.prepareInstall(['claude'], {
     homeDirectory,
+    env: {},
     platform: 'win32',
     commandAvailable: async (command) => command === 'claude',
   });
@@ -187,6 +190,7 @@ test('does not change agent configuration until the interactive confirmation', a
 
   const result = await installer.runInteractiveInstall({
     homeDirectory,
+    env: {},
     input,
     output,
     ask: async () => replies.shift(),
@@ -205,6 +209,7 @@ test('applies the selected interactive installation after confirmation', async (
 
   const result = await installer.runInteractiveInstall({
     homeDirectory,
+    env: {},
     input,
     output,
     ask: async () => replies.shift(),
@@ -230,6 +235,7 @@ test('does not update agent configuration when installed-package verification fa
   await assert.rejects(
     installer.runInteractiveInstall({
       homeDirectory,
+      env: {},
       input,
       output,
       ask: async () => replies.shift(),

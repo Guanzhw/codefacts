@@ -25,11 +25,30 @@ use crate::indexer::parser::CodeParser;
 
 use crate::types::{CodeNode, Language};
 
+mod call_review;
+pub(crate) mod change_review;
+mod node_resolution;
+mod priming;
+pub(crate) use call_review::CallReview;
+
 // A version check should be effectively instantaneous. Keep a missing or
 // hung optional provider from dominating the first `expand` response.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 // One shared deadline covers initialization, server requests, writes and refs.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(4);
+
+// A batch of definition requests can follow a cold project-wide scan.
+// Give the entire batch one extra second, never a fresh budget per request.
+// A single Python target uses references only, even when it has candidates.
+fn query_budget(language: Language, has_calls: bool, siblings: bool) -> Duration {
+    if has_calls
+        && (TYPESCRIPT_LANGUAGES.contains(&language) || (language == Language::Python && siblings))
+    {
+        SESSION_TIMEOUT + Duration::from_secs(1)
+    } else {
+        SESSION_TIMEOUT
+    }
+}
 // Windows taskkill must enumerate the process tree; real Pyright cleanup can
 // exceed 250 ms before it reports successful termination.
 #[cfg(windows)]
@@ -209,6 +228,7 @@ pub struct LspWorkspaceScope {
 
 #[derive(Debug)]
 struct LspDocument {
+    relative: String,
     uri: String,
     language: Language,
     source: String,
@@ -285,8 +305,18 @@ impl LspManager {
         }
     }
 
+    pub(crate) fn disabled(&self) -> bool {
+        self.mode == LspMode::Off
+    }
+
     pub(crate) fn needs_indexed_snapshot(&self, node: &CodeNode) -> bool {
         self.mode != LspMode::Off && provider_for(node.language).is_some()
+    }
+
+    pub(crate) fn can_check_script_tokens(&self, node: &CodeNode) -> bool {
+        self.mode != LspMode::Off
+            && (TYPESCRIPT_LANGUAGES.contains(&node.language) || node.language == Language::Python)
+            && provider_for(node.language).is_some_and(|p| command_on_path(provider_command(p)))
     }
 
     pub fn references(
@@ -295,7 +325,23 @@ impl LspManager {
         node: &CodeNode,
         file_hashes: &HashMap<String, String>,
     ) -> SemanticReferenceResult {
-        let deadline = Instant::now() + SESSION_TIMEOUT;
+        self.references_with_priority(root, node, file_hashes, None, |_, _| Ok(Vec::new()))
+    }
+
+    pub(crate) fn references_with_priority(
+        &self,
+        root: &Path,
+        node: &CodeNode,
+        file_hashes: &HashMap<String, String>,
+        mut review: Option<&mut CallReview<'_>>,
+        rank: impl FnOnce(&[Language], usize) -> crate::error::Result<Vec<String>>,
+    ) -> SemanticReferenceResult {
+        let deadline = Instant::now()
+            + query_budget(
+                node.language,
+                review.as_ref().is_some_and(|r| !r.edges.is_empty()),
+                review.as_ref().is_some_and(|r| !r.siblings.is_empty()),
+            );
         if self.mode == LspMode::Off {
             return SemanticReferenceResult::Disabled;
         }
@@ -305,25 +351,95 @@ impl LspManager {
             };
         };
 
-        let (documents, mut workspace) =
-            match workspace_documents(root, node, provider, file_hashes, deadline) {
-                Ok(snapshot) => snapshot,
-                Err(message) => {
+        // Include ranking in the shared deadline. Avoid a graph query when
+        // the optional server is absent or there is nothing to reorder.
+        let mut priority = if file_hashes.len() > 2 && command_on_path(provider_command(provider)) {
+            match rank(provider.languages, MAX_WORKSPACE_FILES - 1) {
+                Ok(paths) => paths,
+                Err(error) => {
                     return SemanticReferenceResult::Failed {
                         provider: provider.id,
-                        message,
+                        message: format!("could not rank indexed documents: {error}"),
                     }
                 }
-            };
+            }
+        } else {
+            Vec::new()
+        };
+        if let Some(r) = review.as_deref().filter(|r| {
+            r.definition_only
+                || r.multiple_files()
+                || node.language == Language::Python && !r.siblings.is_empty()
+        }) {
+            // The ranking anchor can be a different declaration or just
+            // one of several Python methods. Offer the group's actual
+            // callers first within the same file budget.
+            let mut seen = HashSet::new();
+            priority = r
+                .siblings
+                .iter()
+                .map(|n| &n.file_path)
+                .chain(r.edges.iter().map(|e| &e.file_path))
+                .chain(&priority)
+                .filter(|p| *p != &node.file_path && seen.insert(p.as_str()))
+                .take(MAX_WORKSPACE_FILES - 1)
+                .cloned()
+                .collect();
+        }
+        let focus = priming::review_files(
+            root,
+            &node.file_path,
+            node.language,
+            file_hashes,
+            review.as_deref(),
+        );
+        // One cold project load can still dominate even with fewer didOpens.
+        // Extend the existing shared deadline, never the per-token requests.
+        let deadline = if focus.is_some() {
+            deadline + Duration::from_secs(1)
+        } else {
+            deadline
+        };
+        let (documents, mut workspace) = match workspace_documents(
+            root,
+            node,
+            provider,
+            file_hashes,
+            &priority,
+            focus.as_ref(),
+            deadline,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(message) => {
+                return SemanticReferenceResult::Failed {
+                    provider: provider.id,
+                    message,
+                }
+            }
+        };
         let selected = &documents[0]; // The selected definition is always first.
-        let Some(position) = symbol_position(&selected.source, node) else {
+        let Some(position) = prepare_positions(
+            &selected.source,
+            node,
+            review.as_deref_mut(),
+            &documents[1..],
+        ) else {
             return SemanticReferenceResult::NotApplicable {
                 provider: provider.id,
-                message:
+                message: if review.as_ref().is_some_and(|r| r.multiple_files()) {
+                    "The bounded workspace could not verify every method declaration. Narrow with file_path.".into()
+                } else {
                     "the indexed definition has no unique grammar name capture in its AST range"
-                        .into(),
+                        .into()
+                },
             };
         };
+        if position.non_call && review.as_ref().is_some_and(|r| r.siblings.is_empty()) {
+            return SemanticReferenceResult::NotApplicable{
+                provider:provider.id,
+                message:"Reference target is an accessor or abstract declaration. Inspect the actual callable or implementation.".into()
+            };
+        }
         let root_uri = match path_to_file_uri(root) {
             Ok(uri) => uri,
             Err(message) => {
@@ -334,31 +450,31 @@ impl LspManager {
             }
         };
 
-        let locations = match query_references(provider, &root_uri, &documents, position, deadline)
-        {
-            Ok((locations, readiness)) => {
-                workspace.readiness = readiness;
-                locations
-            }
-            Err(QueryError::Unavailable(message)) => {
-                return SemanticReferenceResult::Unavailable {
-                    provider: provider.id,
-                    message,
-                };
-            }
-            Err(QueryError::NotApplicable(message)) => {
-                return SemanticReferenceResult::NotApplicable {
-                    provider: provider.id,
-                    message,
-                };
-            }
-            Err(QueryError::Failed(message)) => {
-                return SemanticReferenceResult::Failed {
-                    provider: provider.id,
-                    message,
-                };
-            }
-        };
+        let locations =
+            match query_references(provider, &root_uri, &documents, position, review, deadline) {
+                Ok((locations, readiness)) => {
+                    workspace.readiness = readiness;
+                    locations
+                }
+                Err(QueryError::Unavailable(message)) => {
+                    return SemanticReferenceResult::Unavailable {
+                        provider: provider.id,
+                        message,
+                    };
+                }
+                Err(QueryError::NotApplicable(message)) => {
+                    return SemanticReferenceResult::NotApplicable {
+                        provider: provider.id,
+                        message,
+                    };
+                }
+                Err(QueryError::Failed(message)) => {
+                    return SemanticReferenceResult::Failed {
+                        provider: provider.id,
+                        message,
+                    };
+                }
+            };
         SemanticReferenceResult::Success {
             provider: provider.id,
             locations,
@@ -403,6 +519,8 @@ fn workspace_documents(
     node: &CodeNode,
     provider: &LspProvider,
     file_hashes: &HashMap<String, String>,
+    priority: &[String],
+    focus: Option<&HashSet<&str>>,
     deadline: Instant,
 ) -> std::result::Result<(Vec<LspDocument>, LspWorkspaceScope), String> {
     let root = root
@@ -419,10 +537,27 @@ fn workspace_documents(
     if !file_hashes.contains_key(&node.file_path) {
         return Err("the selected symbol has no indexed file snapshot".into());
     }
-    candidates.sort_by_key(|path| (*path != &node.file_path, *path));
+    let indexed_files = candidates.len();
+    if let Some(paths) = focus {
+        candidates.retain(|p| **p == node.file_path || paths.contains(p.as_str()));
+    }
+    // Priority paths can only reorder already eligible files. They confer
+    // neither access to extra paths nor permission to skip hash validation.
+    let order: HashMap<_, _> = priority
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (path, i))
+        .collect();
+    candidates.sort_by_cached_key(|path| {
+        (
+            *path != &node.file_path,
+            order.get(*path).copied().unwrap_or(usize::MAX),
+            *path,
+        )
+    });
     let mut workspace = LspWorkspaceScope {
         mode: "bounded_indexed_snapshot",
-        indexed_files: candidates.len(),
+        indexed_files,
         loaded_files: 0,
         omitted_files: 0,
         loaded_bytes: 0,
@@ -477,6 +612,7 @@ fn workspace_documents(
             let source = String::from_utf8(bytes).ok()?;
             let uri = path_to_file_uri(&path).ok()?;
             Some(LspDocument {
+                relative: relative.clone(),
                 uri,
                 source,
                 language: if relative == &node.file_path {
@@ -639,6 +775,11 @@ fn reference_capability(initialize: &Value) -> std::result::Result<(), QueryErro
             "the language server did not advertise reference support".into(),
         ));
     }
+    require_utf16(initialize)
+}
+
+fn require_utf16(initialize: &Value) -> std::result::Result<(), QueryError> {
+    let capabilities = &initialize["capabilities"];
     // UTF-16 is the protocol default. clangd also uses the legacy extension.
     for encoding in [
         capabilities.get("positionEncoding"),
@@ -657,45 +798,140 @@ fn reference_capability(initialize: &Value) -> std::result::Result<(), QueryErro
     Ok(())
 }
 
+// Reuse the same bounded, read-only workspace handshake for change review.
+// No server or document is reused across user requests.
+fn open_workspace(
+    client: &mut LspClient,
+    provider: &LspProvider,
+    root_uri: &str,
+    documents: &[LspDocument],
+    definitions_only: bool,
+) -> std::result::Result<(Value, &'static str), QueryError> {
+    let initialize = client.session.request(
+        "initialize",
+        json!({
+            "processId": Value::Null,
+            "clientInfo": { "name": "codefacts" },
+            "rootUri": root_uri,
+            "workspaceFolders": [{ "uri": root_uri, "name": "codefacts" }],
+            "capabilities": initialization_capabilities(provider),
+            "initializationOptions": initialization_options(provider),
+        }),
+    )?;
+    if definitions_only {
+        require_utf16(&initialize)?;
+        if !matches!(
+            initialize["capabilities"]["definitionProvider"],
+            Value::Bool(true) | Value::Object(_)
+        ) {
+            return Err(QueryError::NotApplicable(
+                "definition lookup is not available".into(),
+            ));
+        }
+    } else {
+        reference_capability(&initialize)?;
+    }
+    client.session.notify("initialized", json!({}))?;
+    if provider.id == "pyright" {
+        // In workspace-folder mode Pyright 1.1.407 defers initial
+        // configuration until a change notification. Request its normal
+        // settings handshake without supplying client overrides.
+        client
+            .session
+            .notify("workspace/didChangeConfiguration", json!({"settings": {}}))?;
+    }
+    client.session.prepare_readiness()?;
+    for document in documents {
+        client.session.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": { "uri": document.uri, "languageId": language_id(document.language),
+                    "version": 1, "text": document.source }
+            }),
+        )?;
+    }
+    let readiness = client.session.wait_for_readiness(provider.id, documents)?;
+
+    Ok((initialize, readiness))
+}
+
 fn query_references(
     provider: &LspProvider,
     root_uri: &str,
     documents: &[LspDocument],
-    position: LspPosition,
+    positions: DefinitionPositions,
+    review: Option<&mut CallReview<'_>>,
     deadline: Instant,
 ) -> std::result::Result<(Vec<LspLocation>, &'static str), QueryError> {
+    let position = positions.name;
     let mut client = LspClient::start(provider, root_uri, deadline)?;
     let result = (|| {
-        let initialize = client.session.request(
-            "initialize",
-            json!({
-                "processId": Value::Null,
-                "clientInfo": { "name": "codefacts" },
-                "rootUri": root_uri,
-                "workspaceFolders": [{ "uri": root_uri, "name": "codefacts" }],
-                "capabilities": initialization_capabilities(provider),
-                "initializationOptions": initialization_options(provider),
-            }),
-        )?;
-        reference_capability(&initialize)?;
-        client.session.notify("initialized", json!({}))?;
-        client.session.prepare_readiness()?;
-        for document in documents {
-            client.session.notify("textDocument/didOpen", json!({
-                "textDocument": { "uri": document.uri, "languageId": language_id(document.language),
-                    "version": 1, "text": document.source }
-            }))?;
+        let multi_file = review.as_ref().is_some_and(|r| r.multiple_files());
+        let (initialize, readiness) =
+            open_workspace(&mut client, provider, root_uri, documents, multi_file)?;
+        // Ordinary Python queries retain their exact reference-token
+        // contract. A group of same-file Python declarations additionally
+        // requires a unique definition at the declaration name.
+        let python_group =
+            provider.id == "pyright" && review.as_ref().is_some_and(|r| !r.siblings.is_empty());
+        let definitions = (provider.id == "typescript-language-server" || python_group)
+            && matches!(
+                initialize["capabilities"]["definitionProvider"],
+                Value::Bool(true) | Value::Object(_)
+            );
+        if !definitions && review.as_ref().is_some_and(|r| r.definition_only) {
+            return Err(QueryError::NotApplicable(
+                "An exact definition provider is needed to review calls beyond the indexed target limit.".into(),
+            ));
         }
-        let readiness = client.session.wait_for_readiness(provider.id, documents)?;
-        let response = client.session.request(
-            "textDocument/references",
-            json!({
-                "textDocument": { "uri": documents[0].uri },
-                "position": { "line": position.line, "character": position.character },
-                "context": { "includeDeclaration": true }
-            }),
-        )?;
-        Ok((parse_locations(&response)?, readiness))
+        // A reference to one sibling cannot attribute any call. For a
+        // frequent pair, use both reference sets to rank candidates. For
+        // smaller batches go straight to checking their definitions.
+        let mut references = |uri: &str, position: LspPosition| {
+            let response = client.session.request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": position.line, "character": position.character },
+                    "context": { "includeDeclaration": true }
+                }),
+            )?;
+            parse_locations(&response)
+        };
+        let mut locations = if python_group || multi_file {
+            if !definitions {
+                return Err(QueryError::NotApplicable(
+                    "A reference alone cannot distinguish these declarations. The provider must support definition lookup.".into(),
+                ));
+            }
+            if let Some(pair) = review
+                .as_ref()
+                .and_then(|r| r.reference_pair())
+                .filter(|_| !multi_file || reference_capability(&initialize).is_ok())
+            {
+                let mut hints = Vec::new();
+                for (file, at) in pair {
+                    if let Some(src) = documents.iter().find(|d| d.relative == file) {
+                        hints.extend(references(&src.uri, at)?);
+                    }
+                }
+                hints
+            } else {
+                Vec::new()
+            }
+        } else {
+            references(&documents[0].uri, position)?
+        };
+        if let Some(review) = review.filter(|_| definitions) {
+            review.check(
+                &mut client.session,
+                documents,
+                positions,
+                &mut locations,
+                &initialize,
+            );
+        }
+        Ok((locations, readiness))
     })();
     client.finish().map_err(QueryError::Failed)?;
     result
@@ -728,6 +964,11 @@ fn initialization_options(provider: &LspProvider) -> Value {
             "cargo": { "buildScripts": { "enable": false }, "extraArgs": ["--frozen"],
                 "extraEnv": { "CARGO_NET_OFFLINE": "true", "RUSTUP_AUTO_INSTALL": "0" } },
             "procMacro": { "enable": false } })
+    } else if provider.id == "typescript-language-server" {
+        // A separate syntax server can answer references and definitions
+        // while the project is still loading, missing cross-file bindings.
+        // These short-lived queries need the semantic server throughout.
+        json!({ "tsserver": { "useSyntaxServer": "never" } })
     } else if provider.id == "bash-language-server" {
         // InitializationOptionsSchema takes these fields directly, unlike
         // workspace/configuration's enclosing bashIde section.
@@ -849,6 +1090,34 @@ impl LspSession {
         } else {
             Ok(remaining)
         }
+    }
+
+    // Never spend the time needed for cleanup and source revalidation
+    // waiting for one more definition. After a missing response the
+    // caller stops issuing requests, including supplemental lookups.
+    fn review_deadline(&self) -> Option<Instant> {
+        self.deadline
+            .checked_sub(CLEANUP_TIMEOUT + Duration::from_millis(100))
+    }
+
+    fn review_request(&mut self, method: &str, params: Value) -> Option<Value> {
+        let original = self.deadline;
+        let stop = self.review_deadline()?;
+        if Instant::now() >= stop {
+            return None;
+        }
+        self.deadline = stop;
+        let result = self.request(method, params);
+        self.deadline = original;
+        result.ok()
+    }
+
+    fn import_request(&mut self, params: Value) -> Option<Value> {
+        let original = self.deadline;
+        self.deadline = original.min(Instant::now() + Duration::from_millis(100));
+        let result = self.request("textDocument/definition", params);
+        self.deadline = original;
+        result.ok()
     }
 
     fn request(&mut self, method: &str, params: Value) -> std::result::Result<Value, String> {
@@ -1389,7 +1658,128 @@ fn parse_location(value: &Value) -> Option<LspLocation> {
         .then_some(location)
 }
 
+#[cfg(test)]
 fn symbol_position(source: &str, node: &CodeNode) -> Option<LspPosition> {
+    Some(definition_positions(source, node)?.name)
+}
+
+#[derive(Clone, Copy)]
+struct DefinitionPositions {
+    name: LspPosition,
+    function: Option<LspPosition>,
+    non_call: bool,
+}
+
+// Definition navigation can land on a property accessor rather than the
+// function returned by that accessor. Keep reference navigation intact.
+// Also reject explicit Python abstract contracts as implementation steps.
+// This check is syntactic. Aliased and user-defined descriptors may differ.
+fn non_call_definition(n: tree_sitter::Node<'_>, src: &[u8]) -> bool {
+    if n.kind() == "method_definition" {
+        return n
+            .children(&mut n.walk())
+            .any(|c| matches!(c.kind(), "get" | "set"));
+    }
+    let wrapper = match n.kind() {
+        "decorated_definition" => n,
+        "function_definition" => match n.parent() {
+            Some(p) if p.kind() == "decorated_definition" => p,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let mut cursor = wrapper.walk();
+    let excluded = wrapper
+        .named_children(&mut cursor)
+        .filter(|c| c.kind() == "decorator")
+        .any(|c| {
+            let Some(token) = c.named_child(0) else {
+                return true;
+            };
+            let key = match token.kind() {
+                "identifier" => token,
+                "attribute" => match token.child_by_field_name("attribute") {
+                    Some(last) => last,
+                    None => return true,
+                },
+                _ => return false,
+            };
+            matches!(
+                key.utf8_text(src),
+                Ok("property"
+                    | "cached_property"
+                    | "getter"
+                    | "setter"
+                    | "deleter"
+                    | "abstractproperty"
+                    | "abstractmethod"
+                    | "abstractclassmethod"
+                    | "abstractstaticmethod")
+            )
+        });
+    excluded
+}
+
+#[cfg(test)]
+fn definition_positions(source: &str, node: &CodeNode) -> Option<DefinitionPositions> {
+    prepare_positions(source, node, None, &[])
+}
+
+fn prepare_positions(
+    source: &str,
+    node: &CodeNode,
+    review: Option<&mut CallReview<'_>>,
+    others: &[LspDocument],
+) -> Option<DefinitionPositions> {
+    // Parse each verified declaration file once. Every target must be in
+    // the opened workspace before asking the provider to identify calls.
+    let tree = CodeParser::new().parse(source, node.language).ok()?;
+    let lines: Vec<_> = source.split('\n').collect();
+    let query = CodeParser::cached_query(node.language).ok()?;
+    let lookup = |n: &CodeNode| definition_in_tree(source, n, &tree, &lines, &query);
+    let selected = lookup(node)?;
+    if let Some(check) = review {
+        let mut peers = HashMap::new();
+        if check.multiple_files() {
+            for doc in others {
+                let mut in_file = check
+                    .siblings
+                    .iter()
+                    .filter(|n| n.file_path == doc.relative)
+                    .peekable();
+                if in_file.peek().is_none() {
+                    continue;
+                }
+                let tree = CodeParser::new().parse(&doc.source, doc.language).ok()?;
+                let lines = doc.source.split('\n').collect::<Vec<_>>();
+                let query = CodeParser::cached_query(doc.language).ok()?;
+                for peer in in_file {
+                    if peer.language != doc.language {
+                        return None;
+                    }
+                    let pos = definition_in_tree(&doc.source, peer, &tree, &lines, &query)?;
+                    peers.insert(peer.id.as_str(), pos);
+                }
+            }
+        }
+        check.prepare_siblings(node, selected, |n| {
+            if n.file_path == node.file_path {
+                lookup(n)
+            } else {
+                peers.get(n.id.as_str()).copied()
+            }
+        })?;
+    }
+    Some(selected)
+}
+
+fn definition_in_tree(
+    source: &str,
+    node: &CodeNode,
+    tree: &tree_sitter::Tree,
+    lines: &[&str],
+    query: &tree_sitter::Query,
+) -> Option<DefinitionPositions> {
     let start = tree_sitter::Point::new(
         usize::try_from(node.start_line.checked_sub(1)?).ok()?,
         usize::try_from(node.start_column).ok()?,
@@ -1401,28 +1791,47 @@ fn symbol_position(source: &str, node: &CodeNode) -> Option<LspPosition> {
     if start >= end {
         return None;
     }
-    let lines: Vec<_> = source.split('\n').collect();
     lines.get(start.row)?.get(..start.column)?;
     lines.get(end.row)?.get(..end.column)?;
     // Reuse the same grammar/query as indexing. A receiver, return type or
     // decorator can spell the same name inside the AST range; textual search
     // cannot identify which token declared this particular symbol.
-    let tree = CodeParser::new().parse(source, node.language).ok()?;
-    let query = CodeParser::cached_query(node.language).ok()?;
     let names = query.capture_names();
     let mut cursor = tree_sitter::QueryCursor::new();
     cursor.set_point_range(start..end);
-    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     let mut positions = HashSet::new();
+    let mut function = None;
+    let mut non_call = false;
     while let Some(matched) = matches.next() {
-        if !matched.captures.iter().any(|capture| {
+        let Some(definition) = matched.captures.iter().find(|capture| {
             names[capture.index as usize].starts_with("definition.")
                 && capture.node.start_position() == start
                 && capture.node.end_position() == end
-        }) {
+        }) else {
             continue;
-        }
+        };
+        non_call |= non_call_definition(definition.node, source.as_bytes());
+        // A JavaScript assignment can have two declaration tokens:
+        // Router.prototype.route = function route(...) {...}. The TS
+        // provider returns the left token for references and the right
+        // token for go-to-definition. Keep only the direct named RHS
+        // captured on the same assignment, never an inner callback.
         for capture in matched.captures {
+            if names[capture.index as usize] == "definition.callable_assignment"
+                && capture.node.start_position() == start
+                && capture.node.end_position() == end
+            {
+                function = capture
+                    .node
+                    .child_by_field_name("right")
+                    .filter(|n| matches!(n.kind(), "function_expression" | "generator_function"))
+                    .and_then(|n| n.child_by_field_name("name"))
+                    .filter(|token| {
+                        token.utf8_text(source.as_bytes()).ok() == Some(node.name.as_str())
+                    })
+                    .and_then(|token| lsp_position_at_byte(source, token.start_byte()));
+            }
             if names[capture.index as usize] == "name"
                 && capture.node.utf8_text(source.as_bytes()).ok()? == node.name
             {
@@ -1436,7 +1845,11 @@ fn symbol_position(source: &str, node: &CodeNode) -> Option<LspPosition> {
     if positions.len() != 1 {
         return None;
     }
-    lsp_position_at_byte(source, positions.into_iter().next()?)
+    Some(DefinitionPositions {
+        name: lsp_position_at_byte(source, positions.into_iter().next()?)?,
+        function,
+        non_call,
+    })
 }
 
 fn lsp_position_at_byte(source: &str, byte_offset: usize) -> Option<LspPosition> {
@@ -1553,7 +1966,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn node(name: &str) -> CodeNode {
+    pub(super) fn node(name: &str) -> CodeNode {
         CodeNode {
             id: "function:src/lib.rs:target:1".to_string(),
             name: name.to_string(),
@@ -1597,8 +2010,34 @@ mod tests {
     }
 
     #[test]
+    fn only_definition_batches_get_the_larger_shared_budget() {
+        for lang in [
+            Language::TypeScript,
+            Language::Tsx,
+            Language::JavaScript,
+            Language::Jsx,
+        ] {
+            assert_eq!(query_budget(lang, true, false), Duration::from_secs(5));
+            assert_eq!(query_budget(lang, false, true), Duration::from_secs(4));
+        }
+        assert_eq!(
+            query_budget(Language::Python, true, true),
+            Duration::from_secs(5)
+        );
+        assert_eq!(query_budget(Language::Python, true, false), SESSION_TIMEOUT);
+        assert_eq!(query_budget(Language::Python, false, true), SESSION_TIMEOUT);
+        for lang in [Language::Go, Language::Rust, Language::Cpp] {
+            assert_eq!(query_budget(lang, true, true), SESSION_TIMEOUT);
+        }
+    }
+
+    #[test]
     fn typescript_provider_uses_the_platform_launcher() {
         let provider = provider_for(Language::TypeScript).expect("TypeScript provider");
+        assert_eq!(
+            initialization_options(provider)["tsserver"]["useSyntaxServer"],
+            "never"
+        );
         #[cfg(windows)]
         assert_eq!(provider_command(provider), "typescript-language-server.cmd");
         #[cfg(not(windows))]
@@ -1819,6 +2258,36 @@ mod tests {
     }
 
     #[test]
+    fn optional_lookups_preserve_the_session_deadline_and_skip_reserved_time() {
+        let (mut session, captured) = mock_session(vec![
+            json!({"jsonrpc":"2.0","id":1,"result":[]}),
+            json!({"jsonrpc":"2.0","id":2,"error":{"code":-1,"message":"failed"}}),
+        ]);
+        let deadline = session.deadline;
+        assert_eq!(
+            session.review_request("textDocument/definition", json!({})),
+            Some(json!([]))
+        );
+        assert_eq!(session.deadline, deadline);
+        assert!(session
+            .review_request("textDocument/implementation", json!({}))
+            .is_none());
+        assert_eq!(session.deadline, deadline);
+        let (mut short, sent) = mock_session(vec![]);
+        let end = Instant::now() + CLEANUP_TIMEOUT;
+        short.deadline = end;
+        assert!(short
+            .review_request("textDocument/implementation", json!({}))
+            .is_none());
+        assert!(short
+            .review_request("textDocument/definition", json!({}))
+            .is_none());
+        assert_eq!(short.deadline, end);
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(captured.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn server_requests_cannot_collide_with_client_responses_or_apply_edits() {
         let (mut session, captured) = mock_session(vec![
             json!({"jsonrpc":"2.0","id":1,"method":"workspace/configuration","params":{"items":[{"section":"python"},{}]}}),
@@ -1976,6 +2445,74 @@ mod tests {
     }
 
     #[test]
+    fn definition_links_only_the_selected_assignment_and_its_direct_function() {
+        for (rhs, accept) in [
+            ("function target() {}", true),
+            ("function alt() { function target() {} }", false),
+            ("function () {target()}", false),
+        ] {
+            let source = format!("Dispatch.prototype.target = {rhs};\n");
+            let d = extracted_definition(
+                &source,
+                Language::JavaScript,
+                crate::types::NodeKind::Method,
+            );
+            let names = definition_positions(&source, &d).unwrap();
+            assert_eq!(names.name.character, 19);
+            assert_eq!(names.function.is_some(), accept);
+            if accept {
+                assert_eq!(
+                    names.function.unwrap().character as usize,
+                    source.find("target()").unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reference_tokens_for_accessors_and_abstract_contracts_are_not_execution_steps() {
+        use crate::types::NodeKind;
+        for (l, s, skip) in [
+            (
+                Language::TypeScript,
+                "class L { get target(){return () => 0} }",
+                true,
+            ),
+            (Language::JavaScript, "class L { set target(x){} }", true),
+            (
+                Language::TypeScript,
+                "class L { target(){return this.get()} }",
+                false,
+            ),
+            (
+                Language::Python,
+                "class L:\n    @abc.abstractmethod\n    def target(self): pass\n",
+                true,
+            ),
+            (
+                Language::Python,
+                "class L:\n    @property\n    def target(self): return lambda: 1\n",
+                true,
+            ),
+            (
+                Language::Python,
+                "class L:\n    @target.setter\n    def target(self, val): pass\n",
+                true,
+            ),
+            (
+                Language::Python,
+                "class L:\n    @staticmethod\n    def target(): pass\n",
+                false,
+            ),
+        ] {
+            let n = extracted_definition(s, l, NodeKind::Method);
+            let hit =
+                definition_positions(s, &n).expect("declaration available for direct navigation");
+            assert_eq!(hit.non_call, skip, "{s}");
+        }
+    }
+
+    #[test]
     fn definition_name_capture_disambiguates_receivers_types_and_decorators() {
         use crate::types::NodeKind;
         for (source, language, kind, token) in [
@@ -2028,7 +2565,12 @@ mod tests {
         assert!(!error.contains("xxxxx"));
     }
 
-    fn snapshot_file(root: &Path, name: &str, source: &str, hashes: &mut HashMap<String, String>) {
+    pub(super) fn snapshot_file(
+        root: &Path,
+        name: &str,
+        source: &str,
+        hashes: &mut HashMap<String, String>,
+    ) {
         fs::write(root.join(name), source).unwrap();
         hashes.insert(name.into(), hex::encode(Sha256::digest(source.as_bytes())));
     }
@@ -2061,6 +2603,12 @@ mod tests {
             &node,
             provider_for(Language::Python).unwrap(),
             &hashes,
+            &[
+                "changed.py".into(),
+                "other.rs".into(),
+                "not-indexed.py".into(),
+            ],
+            None,
             Instant::now() + SESSION_TIMEOUT,
         )
         .unwrap();
@@ -2095,6 +2643,8 @@ mod tests {
             &node,
             provider_for(Language::Python).unwrap(),
             &hashes,
+            &[],
+            None,
             Instant::now() + SESSION_TIMEOUT,
         )
         .unwrap();
@@ -2113,6 +2663,8 @@ mod tests {
             &node,
             provider_for(Language::Python).unwrap(),
             &hashes,
+            &["a.py".into()],
+            None,
             Instant::now() + SESSION_TIMEOUT,
         )
         .unwrap();
@@ -2134,6 +2686,8 @@ mod tests {
             &node,
             provider,
             &hashes,
+            &[],
+            None,
             Instant::now() + SESSION_TIMEOUT
         )
         .is_err());
@@ -2144,6 +2698,8 @@ mod tests {
             &node,
             provider,
             &hashes,
+            &[],
+            None,
             Instant::now() + SESSION_TIMEOUT
         )
         .is_err());
@@ -2158,14 +2714,22 @@ mod tests {
             &node,
             provider,
             &hashes,
+            &[],
+            None,
             Instant::now() + SESSION_TIMEOUT
         )
         .is_err());
-        assert!(
-            workspace_documents(directory.path(), &node, provider, &hashes, Instant::now())
-                .unwrap_err()
-                .contains("timed out")
-        );
+        assert!(workspace_documents(
+            directory.path(),
+            &node,
+            provider,
+            &hashes,
+            &[],
+            None,
+            Instant::now()
+        )
+        .unwrap_err()
+        .contains("timed out"));
         assert!(!LspManager::new(LspMode::Off).needs_indexed_snapshot(&node));
         assert!(LspManager::new(LspMode::Auto).needs_indexed_snapshot(&node));
     }
@@ -2194,6 +2758,8 @@ mod tests {
             &python_snapshot_node("target.py"),
             provider_for(Language::Python).unwrap(),
             &hashes,
+            &["escape.py".into()],
+            None,
             Instant::now() + SESSION_TIMEOUT,
         )
         .unwrap();
@@ -2205,6 +2771,7 @@ mod tests {
         ["file:///repo/lib.c", "file:///repo/use.c"]
             .into_iter()
             .map(|uri| LspDocument {
+                relative: uri[13..].to_owned(),
                 uri: uri.into(),
                 language: Language::C,
                 source: String::new(),

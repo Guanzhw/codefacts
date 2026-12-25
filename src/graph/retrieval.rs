@@ -10,7 +10,7 @@ use rusqlite::params;
 
 use crate::error::Result;
 
-use super::store::{split_identifier, GraphStore};
+use super::store::{append_identifier, GraphStore};
 
 const CHUNK_LINES: usize = 40;
 const CHUNK_OVERLAP: usize = 6;
@@ -176,12 +176,22 @@ impl GraphStore {
 
 /// Identifier-expanded lexical text shared by indexing and excerpt selection.
 pub(crate) fn normalize_words(text: &str) -> String {
-    text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .filter(|word| !word.is_empty())
-        .map(split_identifier)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(text.len());
+    for word in text
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        append_identifier(&mut out, word);
+    }
+    if out.is_ascii() {
+        out.make_ascii_lowercase();
+        out
+    } else {
+        out.to_lowercase()
+    }
 }
 
 /// Safe bounded lexical task terms shared by recall and excerpt selection.

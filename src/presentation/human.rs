@@ -45,8 +45,19 @@ pub(super) fn project(workflow: &str, mut value: Value) -> Value {
     {
         fields.remove("next");
     }
+    let numbered = workflow == "impact" && super::direct_calls::project(fields) == Some(true);
     if let Some(matches) = fields.get_mut("matches") {
         symbol_list(matches, None, &ids, true);
+        if numbered {
+            for (i, m) in matches
+                .as_array_mut()
+                .expect("symbol list")
+                .iter_mut()
+                .enumerate()
+            {
+                m["target"] = json!(format!("M{}", i + 1));
+            }
+        }
     }
     match workflow {
         "map" => {
@@ -66,7 +77,10 @@ pub(super) fn project(workflow: &str, mut value: Value) -> Value {
             }
         }
         "expand" => neighborhood(fields, &ids),
-        "impact" => impact(fields, &ids),
+        "impact" => {
+            impact(fields, &ids);
+            super::direct_calls::attach_receivers(fields);
+        }
         "path" => path(fields, &ids),
         _ => unreachable!("human projection requires a known structured workflow"),
     }
@@ -178,6 +192,22 @@ fn symbol(
     Value::Object(fields)
 }
 
+/// Go definitions have historically exposed the bare method as their
+/// display label. Keep it stable and offer the new receiver selector next
+/// to it. Ambiguous matches and references still use their exact IDs.
+fn selected_symbol(value: &Value, ids: &HashSet<String>) -> Value {
+    let mut projected = symbol(value, None, ids, false);
+    if value["language"] == "go" && value["kind"] == "method" {
+        if let Some(qualified) = value["qualified_name"].as_str() {
+            projected["symbol"] = json!(format!("method {}", value["name"].as_str().unwrap()));
+            if projected.get("id").is_none() {
+                projected["selector"] = json!(qualified);
+            }
+        }
+    }
+    projected
+}
+
 fn symbol_ref(value: &Value) -> String {
     // RelationshipFact endpoints are stored symbols, so their exact IDs are
     // accepted unchanged by expand/impact even when the raw name is ambiguous
@@ -205,15 +235,28 @@ fn edge(value: &Value) -> Map<String, Value> {
     if value["evidence"]["confidence"] == "heuristic" {
         fields.insert("binding".into(), json!("candidate"));
     }
+    for key in [
+        "call_position",
+        "receiver_binding",
+        "call_scope",
+        "call_source",
+    ] {
+        if let Some(detail) = value.get(key) {
+            fields.insert(key.into(), detail.clone());
+        }
+    }
     if let Some(resolution) = value.get("resolution") {
         fields.insert("resolution".into(), resolution.clone());
     }
     fields
 }
 
-fn relationships(value: &mut Value, counterpart: &str) {
+fn relationships(value: &mut Value, counterpart: &str, show_caller: bool) {
     for value in value.as_array_mut().expect("relationship list") {
         let mut fields = edge(value);
+        if show_caller {
+            fields.insert("from".into(), json!(symbol_ref(&value["from"])));
+        }
         fields.insert(counterpart.into(), json!(symbol_ref(&value[counterpart])));
         if let Some(owner) = value[counterpart].get("rust_impl") {
             fields.insert(format!("{counterpart}_rust_impl"), owner.clone());
@@ -229,17 +272,21 @@ fn relationships(value: &mut Value, counterpart: &str) {
 
 fn neighborhood(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
     if let Some(definition) = fields.get_mut("definition") {
-        *definition = symbol(definition, None, ids, false);
+        *definition = selected_symbol(definition, ids);
     }
+    let grouped = fields.contains_key("matches")
+        && fields
+            .get("section")
+            .is_some_and(|s| s == "checked_callees" || s == "callees");
     for (section, counterpart) in [("callers", "from"), ("callees", "to")] {
         if let Some(edges) = fields.get_mut(section) {
-            relationships(edges, counterpart);
+            relationships(edges, counterpart, grouped && section == "callees");
         }
     }
     if let Some(references) = fields.get_mut("references").and_then(Value::as_object_mut) {
         for (section, counterpart) in [("inbound", "from"), ("outbound", "to")] {
             if let Some(edges) = references.get_mut(section) {
-                relationships(edges, counterpart);
+                relationships(edges, counterpart, false);
             }
         }
         if let Some(semantic) = references
@@ -346,24 +393,379 @@ fn search(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
     }
 }
 
-fn impact(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
-    if !fields.contains_key("affected") {
+/// Only for a page made entirely of file anchors on the same method.
+/// The ES import selects the owner. It is not a call to that method.
+/// Keep entry numbers, import lines, exact parent and resolution. Leave
+/// mixed paths on the general view so each hop keeps its own witness.
+fn owner_imports(fields: &Map<String, Value>, ids: &HashSet<String>) -> Option<Value> {
+    let entries = fields.get("affected")?.as_array()?;
+    let target = fields.get("definition")?;
+    if entries.len() < 3
+        || target["kind"] != "method"
+        || !fields.get("tests")?.as_array()?.is_empty()
+    {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let file = &entry["symbol"];
+        let edge = &entry["witness"];
+        let evidence = &edge["evidence"];
+        let src = &file["evidence"];
+        let path = src["file_path"].as_str()?;
+        if entry["distance"] != 1
+            || entry["witness_direction"] != "reverse"
+            || file["kind"] != "file"
+            || file["name"] != path
+            || path.contains(['\n', '\r'])
+            || file["id"].as_str()?.strip_prefix("file:")? != path
+            || entry.as_object()?.len() != 4
+            || ids.contains(file["id"].as_str()?)
+            || src["extractor"] != "index-file-snapshot"
+            || src["confidence"] != "confirmed"
+            || src.get("start_line").is_some()
+            || file.get("qualified_name").is_some()
+            || edge["kind"] != "imports"
+            || edge["from"] != *file
+            || edge["to"] != *target
+            || edge.as_object()?.len() != 5
+            || evidence["confidence"] != "static"
+            || evidence["extractor"] != "tree-sitter"
+            || evidence["file_path"] != path
+            || evidence["start_line"].as_u64()? == 0
+            || !matches!(
+                edge["resolution"].as_str()?,
+                "es_type_namespace_imported_owner"
+                    | "es_namespace_imported_owner"
+                    | "es_type_imported_owner"
+                    | "es_imported_owner"
+            )
+        {
+            return None;
+        }
+        rows.push(json!({
+            "entry": i + 1,
+            "import_at": locator(evidence, None),
+            "resolution": edge["resolution"]
+        }));
+    }
+    Some(json!({
+        "parent": target["id"],
+        "distance": 1,
+        "direction": "reverse",
+        "test_associated": false,
+        "witness": "Each row shows a static import of the method owner. Imports alone do not establish method calls.",
+        "extractor": "index-file-snapshot",
+        "file_imports": rows
+    }))
+}
+
+pub(super) const SHORT_TRAVERSAL: &str = "Static hops reverse dependencies and follow membership forward. Imports continue only via imports. No inferred file members or uncertain bindings. Dispatch and extraction may miss dependents. Tests flag reachable symbols. Execution unknown.";
+pub(super) const SHORT_REFERENCE: &str = "Match by Python call token or by line elsewhere. Caller names the enclosing function or method. Dispatch is unknown.";
+pub(super) const SHORT_DEFINITION: &str = "One definition per semantic token. Implementation counts describe provider results. Actual dispatch may vary.";
+
+// Count the displayed rows, never unique callers or runnable tests. Keep
+// traversal limits, review truncation and provider scope independent.
+fn review_page(fields: &Map<String, Value>) -> Option<String> {
+    let review = fields.get("review")?;
+    let sites = review["sites"].as_array()?;
+    let mut parts = Vec::new();
+    for level in ["static", "semantic", "conditional", "heuristic"] {
+        let count = sites.iter().filter(|s| s["confidence"] == level).count();
+        if count != 0 {
+            parts.push(format!("{count} {level}"));
+        }
+    }
+    if sites.is_empty() && review["truncated"] == true {
+        parts.push("no sites shown".into());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let tests = sites
+        .iter()
+        .filter(|s| s["test_associated"] == true)
+        .count();
+    if tests > 0 {
+        parts.push(format!("test-associated rows {tests}"));
+    }
+    if review["truncated"] == true {
+        parts.push("review truncated".into());
+    }
+    if review["semantic"]["workspace"]["partial"] == true {
+        parts.push("partial LSP scope".into());
+    }
+    if review["semantic"]["truncated"] == true {
+        parts.push("provider truncated".into());
+    }
+    Some(format!("{} | coverage unknown", parts.join(", ")))
+}
+
+// Only move standard explanations. Leave instructions, warnings, partial
+// results and unfamiliar notes in their original section and order.
+fn position_notes(fields: &mut Map<String, Value>) {
+    use crate::service::{DEFINITION_NOTE, REFERENCE_NOTE, TRAVERSAL_NOTE};
+    if fields.get("message").and_then(Value::as_str) == Some(TRAVERSAL_NOTE) {
+        if let Some(t) = fields
+            .get_mut("traversal")
+            .and_then(Value::as_object_mut)
+            .filter(|t| !t.contains_key("message"))
+        {
+            t.insert("message".into(), json!(SHORT_TRAVERSAL));
+            fields.remove("message");
+        }
+    }
+    let Some(review) = fields.get_mut("review").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if review.contains_key("condition")
+        || review.contains_key("details")
+        || !review.get("semantic").is_some_and(|s| s["status"] == "ok")
+        || !review
+            .get("sites")
+            .and_then(Value::as_array)
+            .is_some_and(|sites| {
+                !sites.is_empty() && sites.iter().all(|s| s["confidence"] == "semantic")
+            })
+    {
         return;
     }
+    let note = match review.get("note").and_then(Value::as_str) {
+        Some(REFERENCE_NOTE) => SHORT_REFERENCE,
+        Some(DEFINITION_NOTE) => SHORT_DEFINITION,
+        _ => return,
+    };
+    review.remove("note");
+    review.insert("details".into(), json!({"note":note}));
+}
+
+fn impact(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
+    if let Some(paths) = fields.get_mut("test_paths") {
+        if let Some(tests) = paths.get_mut("tests").and_then(Value::as_array_mut) {
+            for test in tests {
+                if let Some(steps) = test["steps"].as_array() {
+                    test["steps"] = Value::String(
+                        steps
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" → "),
+                    );
+                }
+            }
+        }
+        if let Some(calls) = paths.get_mut("calls").and_then(Value::as_array_mut) {
+            for step in calls {
+                if let Some(row) = step.as_object_mut() {
+                    row.remove("source_hash");
+                }
+            }
+        }
+    }
+    for key in ["test_files", "routes"] {
+        let Some(files) = fields.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in files {
+            for key in ["witness", "calls"] {
+                if let Some(steps) = item.get(key).and_then(Value::as_array) {
+                    item[key] = json!(steps
+                        .iter()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" → "));
+                }
+            }
+        }
+    }
     if let Some(sites) = fields
-        .get_mut("review")
-        .and_then(|v| v.get_mut("sites"))
+        .get_mut("direct_calls")
+        .and_then(|data| data.get_mut("sites"))
         .and_then(Value::as_array_mut)
     {
         for site in sites {
+            // Flat tables cannot contain nested arrays. Keep the declaration
+            // list in one cell without dropping or recomputing any entries.
+            if let Some(lines) = site.get("implementation_lines").and_then(Value::as_array) {
+                if lines.iter().all(Value::is_u64) {
+                    site["implementation_lines"] = json!(lines
+                        .iter()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","));
+                }
+            }
+            if let Some(caller) = site.as_object_mut().and_then(|r| r.remove("caller")) {
+                site["within"] = json!(format!(
+                    "{} @{}",
+                    caller["name"].as_str().expect("enclosing symbol"),
+                    caller["start_line"]
+                ));
+            }
+        }
+    }
+    let ambiguous = fields.contains_key("conditional_calls");
+    if !ambiguous
+        && !fields.contains_key("affected")
+        && !fields.get("section").is_some_and(|s| s == "review")
+    {
+        return;
+    }
+    if let Some(sites) = fields
+        .get_mut(if ambiguous {
+            "conditional_calls"
+        } else {
+            "review"
+        })
+        .and_then(|v| v.get_mut("sites"))
+        .and_then(Value::as_array_mut)
+    {
+        // Full JSON retains each annotation chain. Keep its first occurrence
+        // in the table and cross-reference that row on repeated calls.
+        let mut bindings = HashMap::new();
+        let mut context: Option<(String, Value, Option<Value>, usize)> = None;
+        for (index, site) in sites.iter_mut().enumerate() {
             let mut row = Map::new();
             row.insert("at".into(), json!(locator(&site["evidence"], None)));
             for key in ["confidence", "extractor"] {
                 row.insert(key.into(), site["evidence"][key].clone());
             }
+            for key in [
+                "call_position",
+                "target_id",
+                "receiver_binding",
+                "call_scope",
+                "recursive",
+                "receiver_line",
+                "assignment_line",
+                "implementation_lookup",
+                "assertion",
+            ] {
+                if let Some(value) = site.get(key) {
+                    row.insert(key.into(), value.clone());
+                }
+            }
+            if let Some(ctx) = site.get("test_context") {
+                // Keep rows flat. A nested value here would make Markdown
+                // render a separate heading for every call on a busy page.
+                row.insert(
+                    "test_context".into(),
+                    json!(format!(
+                        "{}@{} {}",
+                        ctx["syntax"].as_str().unwrap(),
+                        ctx["line"],
+                        ctx["title"].as_str().unwrap()
+                    )),
+                );
+            }
+            if let Some(kind) = site.get("match_kind") {
+                row.insert("match_kind".into(), kind.clone());
+                if kind == "typescript_readonly_field"
+                    || kind == "typescript_declared_field"
+                    || kind == "typescript_parameter"
+                    || kind == "typescript_return"
+                    || kind == "javascript_prototype_this"
+                    || kind == "javascript_factory_result"
+                    || kind == "javascript_inherited_instance"
+                    || kind == "javascript_super_review"
+                {
+                    if let Some(binding) = row.get("receiver_binding").and_then(Value::as_str) {
+                        let first = bindings.entry(binding.to_owned()).or_insert(index);
+                        if *first != index {
+                            row.insert(
+                                "receiver_binding".into(),
+                                json!(format!("as in row {}", *first + 1)),
+                            );
+                        }
+                    }
+                }
+                if kind == "called_token" || kind == "call_definition" {
+                    row.insert(
+                        "utf16_columns".into(),
+                        json!(format!("{}..{}", site["start_column"], site["end_column"])),
+                    );
+                }
+            }
+            if let Some(caller) = site.get("caller") {
+                row.insert("caller".into(), caller["name"].clone());
+                row.insert("defined_at_line".into(), caller["start_line"].clone());
+                row.insert("test_associated".into(), site["test_associated"].clone());
+            }
+            // Preserve each file:line and token column, even for repeated
+            // calls on one line. Only shorten contiguous, identical callback
+            // details, never the confidence, extractor or caller identity.
+            match (
+                site.get("test_context"),
+                site["evidence"]["file_path"].as_str(),
+            ) {
+                (Some(ctx), Some(file))
+                    if site["evidence"]["confidence"] == "static"
+                        && site.get("caller").is_none()
+                        && site.get("match_kind").is_none()
+                        && site.get("call_position").is_some() =>
+                {
+                    let binding = site.get("receiver_binding");
+                    if let Some((_, _, _, first)) =
+                        context.as_ref().filter(|(path, test, proof, _)| {
+                            path == file && test == ctx && proof.as_ref() == binding
+                        })
+                    {
+                        let label = json!(format!("as in row {first}"));
+                        row.insert("test_context".into(), label.clone());
+                        if binding
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| v.len() > 14)
+                        {
+                            row.insert("receiver_binding".into(), label);
+                        }
+                    } else {
+                        context = Some((file.to_owned(), ctx.clone(), binding.cloned(), index + 1));
+                    }
+                }
+                _ => context = None,
+            }
             *site = Value::Object(row);
         }
     }
+    if !fields.contains_key("affected") {
+        if let Some(definition) = fields.get_mut("definition") {
+            *definition = selected_symbol(definition, ids);
+        }
+        return;
+    }
+    if let Some(summary) = review_page(fields) {
+        fields.insert("review_page".into(), json!(summary));
+        position_notes(fields);
+    }
+    let test_entries = if let Some(imports) = owner_imports(fields, ids) {
+        fields.insert("affected".into(), imports);
+        Vec::new()
+    } else {
+        affected_entries(fields, ids)
+    };
+    fields.insert("tests".into(), json!({"affected_entries": test_entries}));
+    if let Some(definition) = fields.get_mut("definition") {
+        *definition = selected_symbol(definition, ids);
+    }
+    // The service's message already states scope, hop cost, import anchors,
+    // extraction gaps, runtime uncertainty and the meaning of test association.
+    fields.remove("scope");
+    fields.remove("relationship_kinds");
+    if let Some(traversal) = fields.get_mut("traversal").and_then(Value::as_object_mut) {
+        traversal.remove("edges_examined");
+        for name in [
+            "depth_limit_reached",
+            "node_limit_reached",
+            "edge_limit_reached",
+        ] {
+            if traversal.get(name).and_then(Value::as_bool) == Some(false) {
+                traversal.remove(name);
+            }
+        }
+    }
+}
+
+fn affected_entries(fields: &mut Map<String, Value>, ids: &HashSet<String>) -> Vec<Value> {
     let tests: HashSet<String> = fields["tests"]
         .as_array()
         .expect("impact tests")
@@ -406,7 +808,14 @@ fn impact(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
             evidence["kind"].as_str().unwrap(),
             evidence["callsite"].as_str().unwrap()
         );
-        for name in ["confidence", "extractor", "resolution"] {
+        for name in [
+            "confidence",
+            "extractor",
+            "resolution",
+            "call_position",
+            "receiver_binding",
+            "call_scope",
+        ] {
             if let Some(value) = evidence.get(name).and_then(Value::as_str) {
                 witness.push_str(&format!("; {name}={value}"));
             }
@@ -417,29 +826,16 @@ fn impact(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
         }
         *entry = Value::Object(row);
     }
-    fields.insert("tests".into(), json!({"affected_entries": test_entries}));
-    if let Some(definition) = fields.get_mut("definition") {
-        *definition = symbol(definition, None, ids, false);
-    }
-    // The service's message already states scope, hop cost, import anchors,
-    // extraction gaps, runtime uncertainty and the meaning of test association.
-    fields.remove("scope");
-    fields.remove("relationship_kinds");
-    if let Some(traversal) = fields.get_mut("traversal").and_then(Value::as_object_mut) {
-        traversal.remove("edges_examined");
-        for name in [
-            "depth_limit_reached",
-            "node_limit_reached",
-            "edge_limit_reached",
-        ] {
-            if traversal.get(name).and_then(Value::as_bool) == Some(false) {
-                traversal.remove(name);
-            }
-        }
-    }
+    test_entries
 }
 
 fn path(fields: &mut Map<String, Value>, ids: &HashSet<String>) {
+    if let Some(checked) = fields
+        .get_mut("checked_path")
+        .and_then(Value::as_object_mut)
+    {
+        path(checked, ids);
+    }
     if let Some(nodes) = fields.get_mut("path") {
         symbol_list(nodes, None, ids, false);
     }
@@ -476,6 +872,180 @@ mod tests {
     use super::*;
     use crate::presentation::{markdown, Format};
 
+    #[test]
+    fn ambiguous_method_table_reads_as_a_location_and_a_qualified_target() {
+        let a = "method:m.py:tick:8";
+        let b = "method:m.py:tick:21";
+        let entry = |id, name, line| {
+            json!({"name":"tick","kind":"method","qualified_name":name,
+            "id":id,"evidence":{"file_path":"m.py","start_line":line}})
+        };
+        let row = |id, line| {
+            json!({"target_id":id,
+            "match_kind":"call_definition","source_validation":"current_hash_and_utf16_range_verified",
+            "evidence":{"confidence":"semantic","file_path":"run.py","start_line":line,"end_line":line,"extractor":"lsp:pyright"},
+            "start_column":5,"end_column":9,"test_associated":false,"caller":{"name":"work","start_line":1}})
+        };
+        let page = json!({"freshness":{"status":"fresh","generation":3,"repository_root":"/repo"},
+          "status":"ambiguous","symbol":"tick",
+          "matches":[entry(a,"Clock.tick",8),entry(b,"Watch.tick",21)],
+          "direct_calls":{"note":"Each target_id identifies a method in matches. A definition may have multiple implementations. No runtime dispatch is inferred. No selection, traversal or test inference. Missing sites do not exclude callers.",
+          "semantic":{"status":"ok","provider":"pyright","workspace":{"partial":true}},"truncated":true,
+          "sites":[row(b,3),row(a,4),row(b,5)]}});
+        let present = |p| Format::Markdown.present_for("impact", p);
+        let view = present(page.clone());
+        let md = markdown(&view);
+        let direct = &view["direct_calls"];
+        let mut with_lines = page.clone();
+        with_lines["direct_calls"]["sites"][0]["implementation_lines"] = json!([8, 21]);
+        let table = present(with_lines.clone());
+        assert_eq!(
+            table["direct_calls"]["sites"][0]["implementation_lines"],
+            "8,21"
+        );
+        let text = markdown(&table);
+        assert!(
+            text.contains("|implementation_lines|") && text.contains("8,21"),
+            "{text}"
+        );
+        assert_eq!(
+            Format::Full.present_for("impact", with_lines.clone()),
+            with_lines
+        );
+        assert_eq!(direct["sites"][0]["target"], "Watch.tick@21", "{md}");
+        assert_eq!(direct["sites"][1]["target"], "Clock.tick@8");
+        assert_eq!(direct["sites"][2]["at"], "run.py:5");
+        assert_eq!(direct["sites"][2]["columns"], "5..9");
+        assert!(
+            md.contains("lsp:pyright")
+                && md.contains("semantic")
+                && md.contains("current_hash_and_utf16_range_verified")
+        );
+        assert!(
+            md.contains("work @1")
+                && md.contains("truncated: true")
+                && md.contains("partial: true")
+        );
+        for id in [a, b] {
+            assert_eq!(md.matches(id).count(), 1);
+        }
+        assert_eq!(Format::Full.present_for("impact", page.clone()), page);
+        assert_eq!(
+            Format::Compact.present_for("impact", page.clone())["direct_calls"]["sites"][1]
+                ["target_id"],
+            a
+        );
+        for (ptr, value) in [
+            ("/freshness/status", json!("partial")),
+            ("/direct_calls/note", json!("new caveat")),
+            (
+                "/direct_calls/sites/1/evidence/confidence",
+                json!("heuristic"),
+            ),
+            ("/direct_calls/sites/1/target_id", json!("unknown")),
+            (
+                "/direct_calls/sites/1/evidence/extractor",
+                json!("lsp:other"),
+            ),
+            ("/direct_calls/sites/1/evidence/end_line", json!(5)),
+            (
+                "/direct_calls/sites/1/source_validation",
+                json!("unverified"),
+            ),
+            ("/direct_calls/sites/1/end_column", json!(5)),
+            ("/matches/1/id", json!(a)),
+            ("/matches/1/qualified_name", json!("tick")),
+        ] {
+            let mut bad = page.clone();
+            *bad.pointer_mut(ptr).unwrap() = value;
+            assert_eq!(
+                present(bad)["direct_calls"]["sites"][0]["target_id"],
+                b,
+                "{ptr}"
+            );
+        }
+        let mut future = page;
+        future["direct_calls"]["sites"][1]["evidence"]["new"] = json!("exception");
+        let v = present(future);
+        assert_eq!(v["direct_calls"]["sites"][0]["target_id"], b);
+        assert!(markdown(&v).contains("exception"));
+    }
+
+    #[test]
+    fn review_summary_counts_rows_and_only_their_own_cutoffs() {
+        let mut page = json!({"review":{"sites":[], "truncated":false}, "truncated":true});
+        assert!(review_page(page.as_object().unwrap()).is_none());
+        page["review"]["truncated"] = json!(true);
+        assert_eq!(
+            review_page(page.as_object().unwrap()).unwrap(),
+            "no sites shown, review truncated | coverage unknown"
+        );
+        page["review"] = json!({"truncated":false,"sites":[
+          {"confidence":"semantic","test_associated":true},{"confidence":"semantic","test_associated":true},
+          {"confidence":"conditional"},{"confidence":"heuristic"},{"confidence":"static"}],
+          "semantic":{"workspace":{"partial":true},"truncated":true}});
+        assert_eq!(review_page(page.as_object().unwrap()).unwrap(),
+          "1 static, 2 semantic, 1 conditional, 1 heuristic, test-associated rows 2, partial LSP scope, provider truncated | coverage unknown");
+    }
+
+    #[test]
+    fn only_the_standard_explanations_can_move() {
+        let mut custom = json!({"message":"check both cursors","traversal":{"exhausted":true},
+           "review":{"semantic":{"status":"ok"},"sites":[{"confidence":"semantic"}],
+           "note":"verify the missing module"}});
+        let before = custom.clone();
+        position_notes(custom.as_object_mut().unwrap());
+        assert_eq!(custom, before);
+        custom["message"] = json!(crate::service::TRAVERSAL_NOTE);
+        custom["review"]["note"] = json!(crate::service::REFERENCE_NOTE);
+        position_notes(custom.as_object_mut().unwrap());
+        assert!(custom["traversal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Imports"));
+        assert!(custom["review"]["details"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("Dispatch"));
+    }
+
+    #[test]
+    fn repeat_only_identical_file_call_details_within_a_page() {
+        let site = |path: &str, pos: &str, title: &str| {
+            json!({
+                "call_position":pos, "receiver_binding":"javascript_imported_constructor",
+                "evidence":{"file_path":path,"start_line":8,"end_line":8,"confidence":"static","extractor":"tree-sitter"},
+                "test_context":{"syntax":"test","line":7,"title":title}
+            })
+        };
+        let mut page = json!({"section":"review","review":{"sites":[
+            site("a.js","8:1","a | b"),site("a.js","8:5","a | b"),
+            site("b.js","8:1","a | b"),site("b.js","8:5","another"),
+            site("b.js","8:7","another"),site("b.js","8:9","another"),
+            site("b.js","8:11","another"),site("b.js","8:30","another")
+        ]}});
+        page["review"]["sites"][4]["receiver_binding"] = json!("other");
+        page["review"]["sites"][6]["evidence"]["confidence"] = json!("conditional");
+        let result = project("impact", page.clone());
+        let sites = result["review"]["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 8);
+        assert_eq!(sites[1]["test_context"], "as in row 1");
+        assert_eq!(sites[1]["receiver_binding"], "as in row 1");
+        for i in [0, 2, 3, 4, 5, 6, 7] {
+            assert!(sites[i]["test_context"]
+                .as_str()
+                .unwrap()
+                .starts_with("test@7 "));
+        }
+        for (i, site) in sites.iter().enumerate() {
+            assert_eq!(
+                site["call_position"],
+                page["review"]["sites"][i]["call_position"]
+            );
+        }
+        assert!(markdown(&result).contains("|a.js:8|8:5|static|"));
+        assert_eq!(Format::Full.present_for("impact", page.clone()), page);
+    }
     fn symbol_fact(name: &str, file: &str, line: u32) -> Value {
         json!({
             "id": format!("function:{file}:{name}:{line}"), "name": name,
@@ -489,6 +1059,54 @@ mod tests {
         json!({"kind":"calls", "from":from, "to":to,
             "evidence":{"file_path":"caller.rs", "start_line":line, "end_line":line,
                 "source_hash":"callsite-fingerprint", "extractor":"tree-sitter", "confidence":"static"}})
+    }
+
+    #[test]
+    fn go_definition_preserves_the_display_label_and_exposes_a_reusable_selector() {
+        use crate::{
+            lsp::LspMode,
+            service::{CodeFacts, ImpactOptions},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("box.go"),
+            "package p\ntype Box struct{}\nfunc (b *Box) Read(){}\n",
+        )
+        .unwrap();
+        let facts =
+            CodeFacts::open_with_lsp(root.path(), state.path().join("db"), LspMode::Off).unwrap();
+        for (tool, body) in [
+            (
+                "expand",
+                facts.expand("Read", Some("box.go"), None).unwrap(),
+            ),
+            (
+                "impact",
+                facts
+                    .impact(ImpactOptions {
+                        symbol: "Read",
+                        file_path: Some("box.go"),
+                        max_depth: Some(1),
+                        limit: Some(1),
+                    })
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(body["definition"]["qualified_name"], "Box.Read");
+            let shown = Format::Markdown.present_for(tool, body.clone());
+            let text = markdown(&shown);
+            assert!(text.contains("- symbol: `method Read`\n"), "{text}");
+            assert_eq!(shown["definition"]["selector"], "Box.Read");
+            let selected = facts
+                .expand(
+                    shown["definition"]["selector"].as_str().unwrap(),
+                    Some("box.go"),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(selected["definition"]["id"], body["definition"]["id"]);
+        }
     }
 
     #[test]

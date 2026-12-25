@@ -64,6 +64,58 @@ struct SectionPage {
 }
 
 impl CodeFacts {
+    /// An ordered path requires two resolved endpoints. An ambiguous caller
+    /// group retains every choice even if its optional route details do not fit.
+    pub(crate) fn expand_path(
+        &self,
+        from: DefinitionQuery<'_>,
+        to: DefinitionQuery<'_>,
+        limit: Option<usize>,
+        format: Format,
+    ) -> Result<Value> {
+        let mut result = self.path_at(from, to, limit)?;
+        if result["parameter"] == "from" {
+            result["parameter"] = json!("symbol");
+            if result["status"] == "ambiguous" {
+                result["message"] =
+                    json!("Copy one exact id from matches into symbol to select the source.");
+            }
+        }
+        if format == Format::Full {
+            return Ok(result);
+        }
+        let mut shown = format.present_for("path", result);
+        shown["max_bytes"] = json!(COMPACT_EXPAND_BYTES);
+        if format.text(&shown).len() > COMPACT_EXPAND_BYTES {
+            if let Some(obj) = shown.as_object_mut() {
+                obj.remove("source_review");
+                let has_routes = obj.remove("caller_routes").is_some();
+                let has_check = obj.remove("caller_route_check").is_some();
+                if has_routes || has_check {
+                    obj.insert(
+                        "routes_omitted".into(),
+                        json!("Retry with format=full for alternative caller checks."),
+                    );
+                }
+            }
+            path_source::discard(&mut shown);
+            if format.text(&shown).len() <= COMPACT_EXPAND_BYTES {
+                return Ok(shown);
+            }
+            // A notice must not displace the original choices at the byte limit.
+            if shown
+                .as_object_mut()
+                .and_then(|o| o.remove("routes_omitted"))
+                .is_some()
+                && format.text(&shown).len() <= COMPACT_EXPAND_BYTES
+            {
+                return Ok(shown);
+            }
+            return Err(CodeFactsError::Mcp("Path response exceeds the text budget. Retry with format=full or narrow the endpoints.".into()));
+        }
+        Ok(shown)
+    }
+
     /// Compact mode bounds the final JSON body, including hashes and cursors.
     /// Full mode retains nested evidence for existing structured consumers.
     pub fn expand_page(
@@ -98,6 +150,24 @@ impl CodeFacts {
         limit: Option<usize>,
         format: Format,
     ) -> Result<Value> {
+        self.expand_page_at(
+            DefinitionQuery::named(symbol, file_path),
+            section,
+            cursor,
+            limit,
+            format,
+        )
+    }
+
+    pub(crate) fn expand_page_at(
+        &self,
+        query: DefinitionQuery<'_>,
+        section: ExpandSection,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+        format: Format,
+    ) -> Result<Value> {
+        let symbol = query.symbol;
         if section == ExpandSection::All && cursor.is_some() {
             return Err(CodeFactsError::Mcp(
                 "Use the section named in next with its cursor.".into(),
@@ -106,17 +176,31 @@ impl CodeFacts {
         let freshness = self.refresh()?;
         let _read = self.store.read_scope()?;
         let owners = &RustImplProjection::default();
-        let node = match self.resolve_symbol(owners, symbol, file_path)? {
-            SymbolResolution::One(node) => node,
+        let (node, decorator) = match self.resolve_symbol_at(owners, query)? {
+            SymbolResolution::One(node, decorator) => (node, decorator),
             other => {
                 let result = match other {
                     SymbolResolution::NotFound => {
                         json!({"freshness": freshness, "status": "not_found", "symbol": symbol, "message": "No indexed symbol matches this identifier."})
                     }
+                    SymbolResolution::Ambiguous(matches)
+                        if section == ExpandSection::Callees
+                            && cursor.is_none()
+                            && query.group_native(&matches, &freshness) =>
+                    {
+                        return self.native_group(
+                            owners,
+                            (_read, freshness),
+                            matches,
+                            bounded_limit(limit),
+                            format,
+                            section.as_str(),
+                        );
+                    }
                     SymbolResolution::Ambiguous(matches) => {
                         json!({"freshness": freshness, "status": "ambiguous", "symbol": symbol, "matches": matches, "message": ambiguity_hint(&matches)})
                     }
-                    SymbolResolution::One(_) => unreachable!(),
+                    SymbolResolution::One(_, _) => unreachable!(),
                 };
                 return if format != Format::Full {
                     bounded_resolution_result(owners, result, format)
@@ -170,6 +254,9 @@ impl CodeFacts {
             "freshness": freshness, "status": "ok", "definition": self.symbol_fact(owners, &node)?,
             "section": section.as_str(), "bounded_by": limit,
         });
+        if let Some(decorator) = decorator {
+            result["method_decorator"] = json!(decorator);
+        }
         if section == ExpandSection::All {
             result["source"] = self.definition_source(&node, MAX_DEFINITION_SOURCE_RESPONSE_LEN)?;
             let markdown = markdown_section(&node);
@@ -197,7 +284,7 @@ impl CodeFacts {
                         owners,
                         &node,
                         incoming,
-                        kind,
+                        Some(kind),
                         offset,
                         limit + 1,
                     )?)?
@@ -354,40 +441,6 @@ impl CodeFacts {
                 "One fact exceeds the response text budget; request format=full.".into(),
             ));
         }
-    }
-
-    fn relationship_page(
-        &self,
-        owners: &RustImplProjection,
-        node: &CodeNode,
-        incoming: bool,
-        kind: EdgeKind,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Vec<RelationshipFact>> {
-        let edges = if incoming {
-            self.store.get_in_edges(&node.id, Some(kind.as_str()))?
-        } else {
-            self.store.get_out_edges(&node.id, Some(kind.as_str()))?
-        };
-        let mut relationships = Vec::new();
-        let mut skipped = 0;
-        for edge in edges {
-            if self.store.get_node(&edge.source)?.is_none()
-                || self.store.get_node(&edge.target)?.is_none()
-            {
-                continue;
-            }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            relationships.push(self.relationship_fact(owners, &edge)?);
-            if relationships.len() == limit {
-                break;
-            }
-        }
-        Ok(relationships)
     }
 }
 
