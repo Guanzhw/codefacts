@@ -446,39 +446,37 @@ pub(super) fn scan<'s>(
             | "update_expression"
             | "for_in_statement"
             | "unary_expression"
-                if derived =>
+                if derived && (n.kind() != "unary_expression" || has(n, &["delete"])) =>
             {
-                if n.kind() != "unary_expression" || has(n, &["delete"]) {
-                    let k = n
-                        .child_by_field_name("left")
-                        .or_else(|| n.child_by_field_name("argument"))?;
-                    match k.kind() {
-                        "identifier" => (),
-                        "member_expression" => {
-                            let key = text(k.child_by_field_name("property")?, s);
-                            if key.contains('\\') {
-                                return None;
-                            }
-                            names.insert(key);
+                let k = n
+                    .child_by_field_name("left")
+                    .or_else(|| n.child_by_field_name("argument"))?;
+                match k.kind() {
+                    "identifier" => (),
+                    "member_expression" => {
+                        let key = text(k.child_by_field_name("property")?, s);
+                        if key.contains('\\') {
+                            return None;
                         }
-                        // A literal key still vetoes that slot even through an
-                        // alias. Escapes and computed keys may spell anything.
-                        "subscript_expression" => {
-                            let index = k.child_by_field_name("index")?;
-                            if index.kind() != "string" || has(k, &["optional_chain"]) {
-                                return None;
-                            }
-                            let raw = text(index, s);
-                            let key = raw.get(1..raw.len().checked_sub(1)?)?;
-                            if key.contains('\\')
-                                || matches!(key, "" | "__proto__" | "prototype" | "constructor")
-                            {
-                                return None;
-                            }
-                            names.insert(key);
-                        }
-                        _ => return None,
+                        names.insert(key);
                     }
+                    // A literal key still vetoes that slot even through an
+                    // alias. Escapes and computed keys may spell anything.
+                    "subscript_expression" => {
+                        let index = k.child_by_field_name("index")?;
+                        if index.kind() != "string" || has(k, &["optional_chain"]) {
+                            return None;
+                        }
+                        let raw = text(index, s);
+                        let key = raw.get(1..raw.len().checked_sub(1)?)?;
+                        if key.contains('\\')
+                            || matches!(key, "" | "__proto__" | "prototype" | "constructor")
+                        {
+                            return None;
+                        }
+                        names.insert(key);
+                    }
+                    _ => return None,
                 }
             }
             _ => (),

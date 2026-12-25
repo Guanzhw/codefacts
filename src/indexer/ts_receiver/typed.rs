@@ -218,9 +218,9 @@ pub(crate) fn dotted_stem(spec: &str) -> bool {
     let Some((base, suffix)) = name.rsplit_once('.') else {
         return false;
     };
-    if base.is_empty()
-        || suffix.is_empty()
-        || matches!(
+    !base.is_empty()
+        && !suffix.is_empty()
+        && !matches!(
             suffix,
             "ts" | "tsx"
                 | "js"
@@ -234,13 +234,9 @@ pub(crate) fn dotted_stem(spec: &str) -> bool {
                 | "d"
                 | "dts"
         )
-        || !name
+        && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-    {
-        return false;
-    }
-    true
 }
 
 fn names<'s>(root: Node<'_>, path: &str, s: &'s str) -> Names<'s> {
