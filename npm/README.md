@@ -34,6 +34,8 @@ npx --yes --prefer-online codefacts@latest --install
 
 This optional command prints the installed platform binary path and verifies
 its package metadata and SHA-256. It performs no GitHub Release download.
+Run `npx --yes codefacts@latest --licenses` to read the project license
+and third-party notices embedded in the native binary.
 
 ## Run
 
@@ -52,7 +54,7 @@ workflow.
 several local projects from one read-only server, start it without `--root` and
 pass an absolute `repository_root` argument to every enabled tool call. Each
 selected project gets its own index at `<repository_root>/.codefacts/index.sqlite`
-by default. The first refresh after upgrading to 0.5.0 reindexes existing stores once. Exact-fact and impact results
+by default. The first refresh after upgrading to 0.6.0 reindexes existing stores once. Exact-fact and impact results
 report `freshness.repository_root`; exploration identifies its root in the text
 header.
 

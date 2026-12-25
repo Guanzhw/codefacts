@@ -21,15 +21,29 @@ use crate::indexer::{IndexOptions, IndexResult, IndexingPipeline};
 use crate::lsp::{self, LspManager, LspMode, SemanticReferenceResult};
 use crate::types::{CodeEdge, CodeNode, EdgeKind, NodeKind};
 
+mod checked_path;
 mod expand;
 mod explore;
+mod file_impact;
+mod go_scope;
 mod impact;
+mod other_definitions;
+mod path_source;
+mod python_context;
 mod python_contract;
 mod python_overload;
+mod python_review;
 mod rust_impl;
+mod rust_review;
+mod script_sites;
+mod source_review;
+mod typescript_config;
+mod typescript_review;
 pub use expand::ExpandSection;
+pub(crate) use explore::MAX_PATCH_BYTES;
 pub use explore::{ExploreOptions, ExploreRead};
 pub use impact::ImpactOptions;
+pub(crate) use impact::{DEFINITION_NOTE, METHOD_CALLS_NOTE, REFERENCE_NOTE, TRAVERSAL_NOTE};
 use rust_impl::RustImplProjection;
 pub use rust_impl::RustImplReference;
 
@@ -50,6 +64,12 @@ pub struct CodeFacts {
     database_path: PathBuf,
     store: GraphStore,
     lsp: LspManager,
+    python_hints: std::cell::RefCell<python_review::Hints>,
+    extended_hints: std::cell::RefCell<python_review::Hints>,
+    receiver_snippets: std::cell::RefCell<python_context::Snippets>,
+    rust_hints: std::cell::RefCell<rust_review::Hints>,
+    module_syntax: std::cell::RefCell<file_impact::SyntaxCache>,
+    review_syntax: std::cell::RefCell<Option<source_review::Syntax>>,
 }
 
 /// Lazily opens one independent fact store for each repository that
@@ -133,17 +153,32 @@ pub struct RelationshipFact {
     /// confirmed single target. Absent for ordinary static facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
+    /// Precise called name: one-based line and zero-based UTF-16 column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_binding: Option<String>,
+    /// The call is inside a nested body, not directly in the named caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_scope: Option<String>,
 }
 
 /// Evidence for one hop in a successful `path` result.
 ///
 /// Entries are ordered to match adjacent `path` nodes: entry `i` describes
-/// the confirmed static call from `path[i]` to `path[i + 1]`. The endpoint
+/// the call from `path[i]` to `path[i + 1]`. The primary path is static.
+/// Only a separate `checked_path` can contain semantic edges. The endpoint
 /// facts deliberately live only in `path`, avoiding a second copy of their
 /// evidence for every hop.
 #[derive(Debug, Serialize)]
 pub struct PathRelationshipFact {
     pub evidence: Evidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_scope: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -268,6 +303,7 @@ impl SemanticSourceSnapshot {
 #[derive(Default)]
 struct SemanticSourceCache {
     snapshots: HashMap<String, SemanticSourceSnapshot>,
+    retained: Option<HashMap<String, String>>,
     loaded_bytes: usize,
 }
 
@@ -280,6 +316,17 @@ impl SemanticSourceCache {
         location: &lsp::LspLocation,
         deadline: Instant,
     ) -> std::result::Result<(), String> {
+        self.current(root, file_path, expected_hash, deadline)?
+            .validate(location)
+    }
+
+    fn current(
+        &mut self,
+        root: &Path,
+        file_path: &str,
+        expected_hash: &str,
+        deadline: Instant,
+    ) -> std::result::Result<&SemanticSourceSnapshot, String> {
         check_semantic_deadline(deadline)?;
         if !self.snapshots.contains_key(file_path) {
             if self.snapshots.len() >= SEMANTIC_VALIDATION_MAX_FILES {
@@ -326,8 +373,11 @@ impl SemanticSourceCache {
                 file_path.into(),
                 SemanticSourceSnapshot::from_source(&source, deadline)?,
             );
+            if let Some(files) = &mut self.retained {
+                files.insert(file_path.to_owned(), source);
+            }
         }
-        self.snapshots[file_path].validate(location)
+        Ok(&self.snapshots[file_path])
     }
 }
 
@@ -416,6 +466,24 @@ struct SearchFilters<'a> {
     symbol_scope: SymbolScope,
 }
 
+/// A line is an assertion about the current declaration, never a nearest-name hint.
+#[derive(Clone, Copy)]
+pub(crate) struct DefinitionQuery<'a> {
+    pub symbol: &'a str,
+    pub file_path: Option<&'a str>,
+    pub line: Option<u32>,
+}
+
+impl<'a> DefinitionQuery<'a> {
+    fn named(symbol: &'a str, file_path: Option<&'a str>) -> Self {
+        Self {
+            symbol,
+            file_path,
+            line: None,
+        }
+    }
+}
+
 impl CodeFacts {
     /// Open a SQLite state file for `root`.
     pub fn open(root: impl AsRef<Path>, database_path: impl AsRef<Path>) -> Result<Self> {
@@ -430,8 +498,10 @@ impl CodeFacts {
         lsp_mode: LspMode,
     ) -> Result<Self> {
         let root = canonical_repository_root(root.as_ref())?;
+        Self::open_canonical(root, database_path.as_ref().to_path_buf(), lsp_mode)
+    }
 
-        let database_path = database_path.as_ref().to_path_buf();
+    fn open_canonical(root: PathBuf, database_path: PathBuf, lsp_mode: LspMode) -> Result<Self> {
         if let Some(parent) = database_path.parent() {
             fs::create_dir_all(parent).map_err(CodeFactsError::Io)?;
         }
@@ -443,6 +513,12 @@ impl CodeFacts {
             database_path,
             store,
             lsp: LspManager::new(lsp_mode),
+            python_hints: Default::default(),
+            extended_hints: Default::default(),
+            receiver_snippets: Default::default(),
+            rust_hints: Default::default(),
+            module_syntax: Default::default(),
+            review_syntax: Default::default(),
         })
     }
 
@@ -457,11 +533,18 @@ impl CodeFacts {
     /// Refresh incrementally before every read workflow. That makes each MCP
     /// result explicitly fresh, rather than serving a silently stale snapshot.
     pub fn refresh(&self) -> Result<Freshness> {
+        self.refresh_with_inventory(None)
+    }
+
+    fn refresh_with_inventory(&self, inventory: Option<&mut HashSet<String>>) -> Result<Freshness> {
         let pipeline = IndexingPipeline::new(&self.store);
-        let result = pipeline.index_directory(&IndexOptions {
-            root_dir: self.root.clone(),
-            incremental: true,
-        })?;
+        let result = pipeline.index_with_inventory(
+            &IndexOptions {
+                root_dir: self.root.clone(),
+                incremental: true,
+            },
+            inventory,
+        )?;
         Ok(freshness(
             result,
             repository_root_identity(&self.root),
@@ -852,13 +935,22 @@ impl CodeFacts {
         file_path: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Value> {
+        self.expand_at(DefinitionQuery::named(symbol, file_path), limit)
+    }
+
+    pub(crate) fn expand_at(
+        &self,
+        query: DefinitionQuery<'_>,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let symbol = query.symbol;
         let freshness = self.refresh()?;
         let _read = self.store.read_scope()?;
         let owners = &RustImplProjection::default();
         let result = (|| {
             let limit = bounded_limit(limit);
-            let resolution = self.resolve_symbol(owners, symbol, file_path)?;
-            let node = match resolution {
+            let resolution = self.resolve_symbol_at(owners, query)?;
+            let (node, decorator) = match resolution {
                 SymbolResolution::NotFound => {
                     return Ok(json!({
                         "freshness": freshness,
@@ -876,7 +968,7 @@ impl CodeFacts {
                         "message": ambiguity_hint(&matches)
                     }));
                 }
-                SymbolResolution::One(node) => node,
+                SymbolResolution::One(node, decorator) => (node, decorator),
             };
 
             let callers =
@@ -908,6 +1000,9 @@ impl CodeFacts {
                 "tests": tests,
                 "bounded_by": limit,
             });
+            if let Some(decorator) = decorator {
+                result["method_decorator"] = json!(decorator);
+            }
             self.annotate_test_associations(&node, &mut result)?;
             crate::presentation::refresh_neighborhood_metadata(&mut result);
             Ok(result)
@@ -929,17 +1024,43 @@ impl CodeFacts {
         to_file_path: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Value> {
+        self.path_at(
+            DefinitionQuery::named(from, from_file_path),
+            DefinitionQuery::named(to, to_file_path),
+            limit,
+        )
+    }
+
+    fn path_at(
+        &self,
+        from: DefinitionQuery<'_>,
+        to: DefinitionQuery<'_>,
+        limit: Option<usize>,
+    ) -> Result<Value> {
         let freshness = self.refresh()?;
         let _read = self.store.read_scope()?;
+        if self.store.generation()? != freshness.generation {
+            return Err(CodeFactsError::Mcp(
+                "The index changed. Retry the path query.".into(),
+            ));
+        }
+        let mut attempted = false;
+        let before = (freshness.generation, freshness.status);
         let owners = &RustImplProjection::default();
         let result = (|| {
             let limit = bounded_limit(limit);
-            let from = match self.resolve_symbol(owners, from, from_file_path)? {
-                SymbolResolution::One(node) => node,
-                other => return self.path_resolution_result(freshness, "from", other),
+            let from = match self.resolve_path_endpoint(owners, from)? {
+                SymbolResolution::One(node, _) => node,
+                other => {
+                    let mut answer = self.path_resolution_result(freshness, "from", other)?;
+                    if answer["status"] == "ambiguous" {
+                        attempted = self.caller_routes(owners, from, to, limit, &mut answer)?;
+                    }
+                    return Ok(answer);
+                }
             };
-            let to = match self.resolve_symbol(owners, to, to_file_path)? {
-                SymbolResolution::One(node) => node,
+            let to = match self.resolve_path_endpoint(owners, to)? {
+                SymbolResolution::One(node, _) => node,
                 other => return self.path_resolution_result(freshness, "to", other),
             };
 
@@ -949,6 +1070,7 @@ impl CodeFacts {
                     "status": "ok",
                     "path": [self.symbol_fact(owners, &from)?],
                     "relationships": [],
+                    "relationship_kind": "calls",
                 }));
             }
 
@@ -956,6 +1078,11 @@ impl CodeFacts {
             let mut previous = HashMap::<String, (String, CodeEdge)>::new();
             let mut visited = HashSet::from([from.id.clone()]);
 
+            let mut nested_calls = 0usize;
+            let mut nested_binding = None;
+            let mut conditions = HashMap::<String, go_scope::Scope>::new();
+            let mut skipped_builds = 0usize;
+            let mut path_length = 1;
             while !queue.is_empty() {
                 if visited.len() >= PATH_SEARCH_VISIT_LIMIT {
                     break;
@@ -963,10 +1090,10 @@ impl CodeFacts {
                 // Query only the current breadth-first frontier. This preserves
                 // shortest-path semantics without loading every node and edge in
                 // a large repository for each MCP request.
-                let frontier_size = queue
-                    .len()
-                    .min(PATH_SEARCH_VISIT_LIMIT.saturating_sub(visited.len()));
-                let frontier = queue.drain(..frontier_size).collect::<Vec<_>>();
+                // Never split a breadth-first layer. A partial frontier must not
+                // let a longer route overtake an unexamined shorter one.
+                let frontier = queue.drain(..).collect::<Vec<_>>();
+                path_length += 1;
                 let edges = self
                     .store
                     .get_confirmed_outgoing_edges(&frontier, EdgeKind::Calls.as_str())?;
@@ -974,23 +1101,53 @@ impl CodeFacts {
                     if visited.len() >= PATH_SEARCH_VISIT_LIMIT {
                         break;
                     }
-                    if visited.insert(edge.target.clone()) {
+                    if let Some(scope) = call_scope(&edge) {
+                        nested_calls += 1;
+                        // Preserve a known JS/TS token binding between the
+                        // two requested endpoints. A callback cannot shorten
+                        // a path or extend it through its enclosing function.
+                        if scope == "script_callback"
+                            && edge.source == from.id
+                            && edge.target == to.id
+                            && nested_binding.is_none()
+                        {
+                            nested_binding = Some(edge);
+                        }
+                        continue;
+                    }
+                    if visited.contains(&edge.target) {
+                        continue;
+                    }
+                    let Some(condition) = conditions
+                        .get(&edge.source)
+                        .cloned()
+                        .unwrap_or_default()
+                        .step(&edge)
+                    else {
+                        skipped_builds += 1;
+                        continue;
+                    };
+                    if condition.restricted() {
+                        conditions.insert(edge.target.clone(), condition);
+                    }
+                    {
+                        visited.insert(edge.target.clone());
                         previous.insert(edge.target.clone(), (edge.source.clone(), edge.clone()));
                         if edge.target == to.id {
-                            let (nodes, relationships) =
-                                self.reconstruct_path(owners, &from.id, &to.id, &previous)?;
-                            if nodes.len() > limit {
+                            if path_length > limit {
                                 return Ok(json!({
                                     "freshness": freshness,
                                     "status": "path_too_long",
                                     "from": self.symbol_fact(owners, &from)?,
                                     "to": self.symbol_fact(owners, &to)?,
-                                    "path_length": nodes.len(),
+                                    "path_length": path_length,
                                     "maximum_path_length": limit,
                                     "relationship_kind": "calls",
                                     "message": "A shortest static calls path was found, but returning it would exceed the response limit. Increase limit up to 50 or inspect intermediate symbols with expand.",
                                 }));
                             }
+                            let (nodes, relationships) =
+                                self.reconstruct_path(owners, &from.id, &to.id, &previous)?;
                             return Ok(json!({
                                 "freshness": freshness,
                                 "status": "ok",
@@ -1004,15 +1161,70 @@ impl CodeFacts {
                 }
             }
 
-            Ok(json!({
+            let mut answer = json!({
                 "freshness": freshness,
                 "status": "no_static_path",
+                "visited": visited.len(),
+                "search_limited": !queue.is_empty(),
+                "visit_limit": PATH_SEARCH_VISIT_LIMIT,
                 "from": self.symbol_fact(owners, &from)?,
                 "to": self.symbol_fact(owners, &to)?,
                 "message": "No bounded static calls path was found. This does not establish runtime unreachability.",
-            }))
+            });
+            if skipped_builds > 0 {
+                answer["build_combinations_skipped"] = json!(skipped_builds);
+                answer["build_note"] = json!(
+                    "Did not join different Go build tags on one path. Check the active build."
+                );
+            }
+            if nested_calls > 0 {
+                answer["nested_calls_excluded"] = json!(nested_calls);
+                answer["scope_note"] = json!("Use expand to inspect calls in nested bodies or outside the caller's executable body. The enclosing function may never invoke them.");
+            }
+            if queue.is_empty() {
+                attempted = self.checked_path(owners, &from, &to, limit, &mut answer)?;
+            }
+            if queue.is_empty() && limit >= 2 && answer.get("checked_path").is_none() {
+                if let Some(e) = nested_binding {
+                    let direct = self.path_relationship_fact(&e)?;
+                    let mut bound = json!({
+                        "freshness":freshness,"status":"ok","relationship_kind":"calls",
+                        "path":[answer["from"].take(),answer["to"].take()],
+                        "relationships":[direct],
+                        "scope_note":"The static call is inside a nested callback. The first symbol is its lexical owner. Verify callback invocation separately."
+                    });
+                    if let Some(check) = answer.get_mut("path_check") {
+                        bound["path_check"] = check.take();
+                    }
+                    return Ok(bound);
+                }
+                if !attempted && before.1 == "fresh" && answer.get("path_check").is_none() {
+                    if let Some(review) = self.source_review(&from, &to, limit, before.0)? {
+                        answer["source_review"] = review;
+                    }
+                }
+            }
+            Ok(answer)
         })();
-        result.map(|value| owners.finish(value))
+        if attempted {
+            // Check the full index again even if a provider could not finish.
+            // A new declaration can change dispatch outside the displayed files.
+            drop(_read);
+            let after = self.refresh()?;
+            if (after.generation, after.status) != before
+                || (before.1 == "partial"
+                    && result
+                        .as_ref()
+                        .is_ok_and(|v| !self.checked_path_files_current(v)))
+            {
+                return Err(CodeFactsError::Mcp(
+                    "Source changed during path checks. Retry with the current checkout.".into(),
+                ));
+            }
+        }
+        let mut answer = result?;
+        self.attach_path_source(&mut answer)?;
+        Ok(owners.finish(answer))
     }
 
     fn unresolved_reference_report(&self) -> Result<Value> {
@@ -1190,9 +1402,9 @@ impl CodeFacts {
                 "status": "ambiguous",
                 "parameter": parameter,
                 "matches": matches,
-                "message": "Path endpoints must resolve to one confirmed symbol."
+                "message": format!("Copy one exact id from matches into {parameter} to select that endpoint.")
             })),
-            SymbolResolution::One(_) => unreachable!("handled by caller"),
+            SymbolResolution::One(_, _) => unreachable!("handled by caller"),
         }
     }
 
@@ -1231,17 +1443,105 @@ impl CodeFacts {
         Ok((nodes, relationships))
     }
 
-    fn resolve_symbol(
+    fn resolve_path_endpoint(
         &self,
         owners: &RustImplProjection,
-        symbol: &str,
-        file_path: Option<&str>,
+        query: DefinitionQuery<'_>,
     ) -> Result<SymbolResolution> {
-        if let Some(node) = self.store.get_node(symbol)? {
-            return Ok(SymbolResolution::One(node));
+        self.resolve_call_endpoint(owners, query, false)
+    }
+
+    fn resolve_call_endpoint(
+        &self,
+        owners: &RustImplProjection,
+        query: DefinitionQuery<'_>,
+        functions_only: bool,
+    ) -> Result<SymbolResolution> {
+        let result = self.resolve_symbol_at(owners, query)?;
+        // Local JS/TS variables without a separate callable definition
+        // cannot serve as indexed call-path endpoints. Retain module values,
+        // multiple callables and exact IDs. Ordinary expand stays unchanged.
+        if let SymbolResolution::Ambiguous(matches) = &result {
+            if query.file_path.is_some()
+                && query.line.is_none()
+                && matches.len() < MAX_LIMIT
+                && matches.iter().all(|m| {
+                    m.name == query.symbol
+                        && matches!(
+                            m.language.as_str(),
+                            "javascript" | "typescript" | "tsx" | "jsx"
+                        )
+                        && matches!(m.kind.as_str(), "method" | "function" | "variable")
+                })
+            {
+                let ids: Vec<_> = matches.iter().map(|m| m.id.clone()).collect();
+                let nodes = self.store.get_nodes_by_ids(&ids)?;
+                if nodes.len() == ids.len()
+                    && nodes
+                        .iter()
+                        .all(|n| n.kind != NodeKind::Variable || n.is_local)
+                {
+                    let mut callable = nodes.into_iter().filter(|n| n.kind != NodeKind::Variable);
+                    if let (Some(chosen), None) = (callable.next(), callable.next()) {
+                        return Ok(SymbolResolution::One(chosen, None));
+                    }
+                }
+            }
         }
+        // Go calls are indexed only against function and method definitions.
+        // Never narrow a clipped response or override an explicit line or id.
+        if let SymbolResolution::Ambiguous(matches) = &result {
+            if query.file_path.is_some()
+                && query.line.is_none()
+                && matches.len() < MAX_LIMIT
+                && matches.iter().all(|m| {
+                    m.language == "go"
+                        && m.name == query.symbol
+                        // A type can be a path endpoint. Only a request
+                        // specifically for a function's calls can set it aside.
+                        && (matches!(m.kind.as_str(), "function" | "method" | "variable" | "type_alias")
+                            || (functions_only && matches!(m.kind.as_str(), "class" | "interface")))
+                })
+            {
+                let mut callable = matches
+                    .iter()
+                    .filter(|m| matches!(m.kind.as_str(), "function" | "method"));
+                if let (Some(chosen), None) = (callable.next(), callable.next()) {
+                    if let Some(node) = self.store.get_node(&chosen.id)? {
+                        return Ok(SymbolResolution::One(node, None));
+                    }
+                }
+            }
+        }
+        // Literal IDs normally win over all name filters. A file supplied
+        // for a path endpoint is also a constraint, even with an exact ID.
+        if let (SymbolResolution::One(n, _), Some(path)) = (&result, query.file_path) {
+            if n.id == query.symbol && n.file_path != self.relative_path(path)? {
+                return Ok(SymbolResolution::NotFound);
+            }
+        }
+        Ok(result)
+    }
+
+    fn resolve_symbol_at(
+        &self,
+        owners: &RustImplProjection,
+        query: DefinitionQuery<'_>,
+    ) -> Result<SymbolResolution> {
+        let DefinitionQuery {
+            symbol,
+            file_path,
+            line,
+        } = query;
+        if line.is_some() && file_path.is_none() {
+            return Err(CodeFactsError::Mcp("'line' requires 'file_path'".into()));
+        }
+        let mut matches = match self.store.get_node(symbol)? {
+            Some(node) if line.is_none() => return Ok(SymbolResolution::One(node, None)),
+            Some(node) => vec![node],
+            None => self.store.get_nodes_by_name(symbol)?,
+        };
         let requested_file = file_path.map(|path| self.relative_path(path)).transpose()?;
-        let mut matches = self.store.get_nodes_by_name(symbol)?;
         // Preserve existing literal names (including dotted names) and IDs.
         // A qualified lookup must match the indexed owner exactly, never
         // fall back to a similarly named method on another class.
@@ -1250,22 +1550,51 @@ impl CodeFacts {
                 if !owner.is_empty() && !name.is_empty() {
                     matches = self.store.get_nodes_by_name(name)?;
                     matches.retain(|n| {
-                        n.language == crate::types::Language::Python
-                            && n.kind == NodeKind::Method
+                        use crate::types::Language;
+                        matches!(
+                            n.language,
+                            Language::Python
+                                | Language::Go
+                                | Language::JavaScript
+                                | Language::Jsx
+                                | Language::TypeScript
+                                | Language::Tsx
+                        ) && n.kind == NodeKind::Method
                             && n.qualified_name.as_deref() == Some(symbol)
                     });
                 }
             }
         }
+        // Rust impl membership is declaration syntax, independent of name
+        // resolution at call sites. Do not strip generic arguments or treat
+        // trait methods as inherent methods. Preserve an exact literal first.
+        if matches.is_empty() {
+            if let Some((selector, name)) = symbol.rsplit_once("::") {
+                if !selector.is_empty() && !name.is_empty() {
+                    matches = self.store.get_nodes_by_name(name)?;
+                    matches.retain(|node| rust_impl::matches_selector(node, selector));
+                }
+            }
+        }
         if let Some(file) = requested_file {
             matches.retain(|node| node.file_path == file);
-            if let Some(index) = self.python_overload_implementation(&matches)? {
-                return Ok(SymbolResolution::One(matches.swap_remove(index)));
+            // Filter before the ambiguity budget and before overload selection.
+            // Explicit positions can select a signature rather than its body.
+            if let Some(line) = line {
+                matches.retain(|node| (node.start_line..=node.end_line).contains(&line));
+            } else if let Some(index) = self.python_overload_implementation(&matches)? {
+                return Ok(SymbolResolution::One(matches.swap_remove(index), None));
+            }
+            if let Some((index, decorator)) = self.python_method_pair(&matches)? {
+                return Ok(SymbolResolution::One(
+                    matches.swap_remove(index),
+                    Some(decorator),
+                ));
             }
         }
         match matches.len() {
             0 => Ok(SymbolResolution::NotFound),
-            1 => Ok(SymbolResolution::One(matches.remove(0))),
+            1 => Ok(SymbolResolution::One(matches.remove(0), None)),
             _ => Ok(SymbolResolution::Ambiguous(
                 matches
                     .iter()
@@ -1284,30 +1613,55 @@ impl CodeFacts {
         kind: Option<EdgeKind>,
         limit: usize,
     ) -> Result<Vec<RelationshipFact>> {
-        let edges = if incoming {
+        self.relationship_page(owners, node, incoming, kind, 0, limit)
+    }
+
+    /// Both endpoints must exist in the read snapshot. The current
+    /// endpoint is the node just resolved in this same scope. Read only
+    /// the neighbor, including for cursor checks, and keep the original
+    /// source-to-target ordering for response-local Rust owner IDs.
+    fn relationship_page(
+        &self,
+        owners: &RustImplProjection,
+        node: &CodeNode,
+        incoming: bool,
+        kind: Option<EdgeKind>,
+        mut offset: usize,
+        limit: usize,
+    ) -> Result<Vec<RelationshipFact>> {
+        let mut edges = if incoming {
             self.store
-                .get_in_edges(&node.id, kind.map(|kind| kind.as_str()))?
+                .get_in_edges(&node.id, kind.map(|k| k.as_str()))?
         } else {
             self.store
-                .get_out_edges(&node.id, kind.map(|kind| kind.as_str()))?
+                .get_out_edges(&node.id, kind.map(|k| k.as_str()))?
         };
-        let mut relationships = Vec::with_capacity(limit);
+        if kind == Some(EdgeKind::Calls) {
+            prioritize_static(&mut edges);
+        }
+        let mut relationships = Vec::with_capacity(edges.len().min(limit));
         for edge in &edges {
             if relationships.len() == limit {
                 break;
             }
-
-            // Extractors retain unresolved static references as edges so the
-            // fact store can represent uncertainty. MCP relationship results
-            // require indexed endpoints, while binding may remain heuristic: a target
-            // that no longer exists after refresh must not turn `expand` into
-            // an internal error or be presented as a confirmed relationship.
-            if self.store.get_node(&edge.source)?.is_none()
-                || self.store.get_node(&edge.target)?.is_none()
-            {
+            let id = if incoming { &edge.source } else { &edge.target };
+            let Some(other) = self.store.get_node(id)? else {
+                continue;
+            };
+            if offset > 0 {
+                offset -= 1;
                 continue;
             }
-            relationships.push(self.relationship_fact(owners, edge)?);
+            let (from, to) = if incoming {
+                (&other, node)
+            } else {
+                (node, &other)
+            };
+            relationships.push(self.relationship_from_facts(
+                edge,
+                self.symbol_fact(owners, from)?,
+                self.symbol_fact(owners, to)?,
+            )?);
         }
         Ok(relationships)
     }
@@ -1361,12 +1715,39 @@ impl CodeFacts {
     }
 
     fn semantic_references(&self, node: &CodeNode, limit: usize) -> Result<Value> {
+        self.semantic_evidence(node, limit, None)
+    }
+
+    fn semantic_evidence(
+        &self,
+        node: &CodeNode,
+        limit: usize,
+        mut review: Option<&mut lsp::CallReview<'_>>,
+    ) -> Result<Value> {
         let file_hashes = if self.lsp.needs_indexed_snapshot(node) {
             self.store.get_file_hashes()?
         } else {
             HashMap::new()
         };
-        match self.lsp.references(&self.root, node, &file_hashes) {
+        if let Some(check) = review.as_deref_mut().filter(|r| {
+            !file_hashes.is_empty()
+                && r.example_limit > 0
+                && r.siblings.is_empty()
+                && matches!(
+                    node.language,
+                    crate::types::Language::TypeScript | crate::types::Language::Tsx
+                )
+        }) {
+            check.node_resolution.config = typescript_config::observed_gap(&self.root);
+        }
+        let references = self.lsp.references_with_priority(
+            &self.root,
+            node,
+            &file_hashes,
+            review.as_deref_mut(),
+            |languages, limit| self.store.semantic_workspace_files(node, languages, limit),
+        );
+        match references {
             SemanticReferenceResult::Disabled => Ok(json!({
                 "status": "disabled",
                 "message": "Semantic LSP references are disabled by --lsp off.",
@@ -1407,6 +1788,37 @@ impl CodeFacts {
                 let mut facts = Vec::with_capacity(locations.len().min(limit));
                 let mut omitted_locations = 0usize;
                 let mut sources = SemanticSourceCache::default();
+                if review.as_ref().is_some_and(|r| {
+                    !r.alternatives.is_empty() || !r.node_resolution.examples.is_empty()
+                }) {
+                    sources.retained = Some(HashMap::new());
+                }
+                // A definition lookup returns a caller range rather than the
+                // declaration. Revalidate the latter in the same source budget.
+                if let Some(check) = review.as_ref().filter(|r| r.checks.is_some()) {
+                    // A provider may have read several selected methods in
+                    // different files. Check each after the request, even if
+                    // the call itself was in a different, unchanged file.
+                    for decl in std::iter::once(node).chain(
+                        check
+                            .siblings
+                            .iter()
+                            .filter(|n| n.file_path != node.file_path),
+                    ) {
+                        let Some(hash) = file_hashes.get(&decl.file_path) else {
+                            return Ok(
+                                json!({"status":"failed","provider":provider,"message":"missing indexed declaration"}),
+                            );
+                        };
+                        if let Err(message) =
+                            sources.current(&self.root, &decl.file_path, hash, deadline)
+                        {
+                            return Ok(
+                                json!({"status":"failed","provider":provider,"message":message}),
+                            );
+                        }
+                    }
+                }
                 for location in locations {
                     if let Err(message) = check_semantic_deadline(deadline) {
                         return Ok(
@@ -1453,7 +1865,7 @@ impl CodeFacts {
                 if let Err(message) = check_semantic_deadline(deadline) {
                     return Ok(json!({"status":"failed", "provider":provider, "message":message}));
                 }
-                Ok(json!({
+                let mut result = json!({
                     "status": "ok",
                     "provider": provider,
                     "position_encoding": "utf-16",
@@ -1461,7 +1873,72 @@ impl CodeFacts {
                     "locations": facts,
                     "truncated": omitted_locations > 0,
                     "omitted_locations": omitted_locations,
-                }))
+                });
+                if let Some(import) = review.as_mut().and_then(|r| r.import_check.take()) {
+                    // Report an observation about the opened source only.
+                    // It is neither a language-server diagnostic nor a call.
+                    if let (Some(hash), Some(index_hash)) = (
+                        file_hashes.get(&import.caller),
+                        file_hashes.get(&import.index_file),
+                    ) {
+                        if sources
+                            .current(&self.root, &import.caller, hash, deadline)
+                            .is_ok()
+                            && sources
+                                .current(&self.root, &import.index_file, index_hash, deadline)
+                                .is_ok()
+                        {
+                            result["import_check"] = json!({
+                              "source":{"file_path":import.caller,"start_line":import.line,"start_column":import.column,"source_hash":hash},
+                              "module":import.module,"navigation":"directory",
+                              "index":{"file_path":import.index_file,"source_hash":index_hash},
+                              "note":"Go to definition returned the directory. The receiver hint uses the listed index file. Check moduleResolution. Navigation alone cannot establish an import failure or a call."
+                            });
+                        }
+                    }
+                }
+                if let Some(r) = review.as_ref().filter(|r| !r.alternatives.is_empty()) {
+                    if let Some(examples) =
+                        sources.other_definitions(&self.root, &file_hashes, r, &facts, deadline)
+                    {
+                        result["other_definitions"] = examples;
+                    }
+                }
+                let checks = review.as_deref_mut().and_then(|r| r.checks.take());
+                if let Some(checks) = checks {
+                    result["truncated"] =
+                        json!(omitted_locations > 0 || checks.skipped > 0 || checks.interrupted);
+                    let typescript = matches!(
+                        node.language,
+                        crate::types::Language::TypeScript | crate::types::Language::Tsx
+                    );
+                    // A successful definition can be local while a different
+                    // call depends on an unresolved cross-file import.
+                    if typescript && checks.has_empty() {
+                        if let Some(gap) = typescript_config::observed_gap(&self.root) {
+                            if let Some(r) = review.as_deref().filter(|r| {
+                                !r.node_resolution.examples.is_empty()
+                                    && r.node_resolution.config.as_ref() == Some(&gap)
+                            }) {
+                                if let Some(report) =
+                                    sources.node_examples(&self.root, &file_hashes, r, deadline)
+                                {
+                                    result["node_resolution"] = report;
+                                }
+                            }
+                            result["project_config"] = gap;
+                        }
+                    }
+                    if checks.all_empty() {
+                        result["message"] = json!(if typescript {
+                            "No definitions returned for any checked call. Check receiver types and imports, including tsconfig extends dependencies and moduleResolution. Callers may still exist."
+                        } else {
+                            "No definitions returned for any checked call. Check project imports and receiver types. Callers may still exist."
+                        });
+                    }
+                    result["definition_checks"] = json!(checks);
+                }
+                Ok(result)
             }
         }
     }
@@ -1493,22 +1970,29 @@ impl CodeFacts {
             .filter(|file| file_hashes.contains_key(file))
     }
 
-    fn relationship_fact(
+    fn relationship_from_facts(
         &self,
-        owners: &RustImplProjection,
         edge: &CodeEdge,
+        from: SymbolFact,
+        to: SymbolFact,
     ) -> Result<RelationshipFact> {
-        let from = self.store.get_node(&edge.source)?.ok_or_else(|| {
-            CodeFactsError::Other(format!("relationship source is missing: {}", edge.source))
-        })?;
-        let to = self.store.get_node(&edge.target)?.ok_or_else(|| {
-            CodeFactsError::Other(format!("relationship target is missing: {}", edge.target))
-        })?;
+        // Endpoint hashes come from file_hashes in this same read snapshot.
+        // Some edge evidence is stored in a third file, so match exact paths.
+        let source_hash = if edge.file_path == from.evidence.file_path {
+            from.evidence.source_hash.clone()
+        } else if edge.file_path == to.evidence.file_path {
+            to.evidence.source_hash.clone()
+        } else {
+            self.source_hash(&edge.file_path)?
+        };
         Ok(RelationshipFact {
             kind: edge.kind.as_str().to_string(),
-            from: self.symbol_fact(owners, &from)?,
-            to: self.symbol_fact(owners, &to)?,
-            evidence: self.edge_evidence(edge)?,
+            from,
+            to,
+            evidence: Self::edge_evidence_with_source_hash(edge, source_hash),
+            call_position: call_position(edge),
+            receiver_binding: receiver_binding(edge),
+            call_scope: call_scope(edge).map(str::to_owned),
             resolution: edge
                 .metadata
                 .as_ref()
@@ -1520,15 +2004,25 @@ impl CodeFacts {
     fn path_relationship_fact(&self, edge: &CodeEdge) -> Result<PathRelationshipFact> {
         Ok(PathRelationshipFact {
             evidence: self.edge_evidence(edge)?,
+            call_position: call_position(edge),
+            receiver_binding: receiver_binding(edge),
+            call_scope: call_scope(edge).map(str::to_owned),
         })
     }
 
     fn edge_evidence(&self, edge: &CodeEdge) -> Result<Evidence> {
-        Ok(Evidence {
+        Ok(Self::edge_evidence_with_source_hash(
+            edge,
+            self.source_hash(&edge.file_path)?,
+        ))
+    }
+
+    fn edge_evidence_with_source_hash(edge: &CodeEdge, source_hash: Option<String>) -> Evidence {
+        Evidence {
             file_path: edge.file_path.clone(),
             start_line: edge.line,
             end_line: edge.line,
-            source_hash: self.source_hash(&edge.file_path)?,
+            source_hash,
             extractor: extractor_for_edge(edge),
             confidence: edge
                 .metadata
@@ -1536,7 +2030,7 @@ impl CodeFacts {
                 .and_then(|metadata| metadata.get("confidence"))
                 .cloned()
                 .unwrap_or_else(|| "static".to_string()),
-        })
+        }
     }
 
     fn symbol_fact(&self, owners: &RustImplProjection, node: &CodeNode) -> Result<SymbolFact> {
@@ -1593,6 +2087,15 @@ impl CodeFacts {
         };
         let content = match fs::read_to_string(canonical_source) {
             Ok(content) => content,
+            Err(e)
+                if node.language == crate::types::Language::Lua
+                    && e.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                return Ok(json!({
+                    "status": "unavailable",
+                    "message": "This Lua file contains non-UTF-8 bytes. Inspect the original file for the exact source.",
+                }));
+            }
             Err(_) => {
                 return Ok(json!({
                     "status": "unavailable",
@@ -1702,6 +2205,36 @@ impl CodeFacts {
         }))
     }
 
+    fn review_source(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        self.review_source_up_to(path, 64 * 1024)
+    }
+
+    fn review_source_up_to(&self, path: &str, max: u64) -> Result<Option<Vec<u8>>> {
+        Ok(self.verified_source(path, max)?.map(|v| v.0))
+    }
+
+    fn verified_source(&self, path: &str, max: u64) -> Result<Option<(Vec<u8>, String)>> {
+        let Ok(real) = self.root.join(path).canonicalize() else {
+            return Ok(None);
+        };
+        if !real.starts_with(&self.root) || !real.is_file() {
+            return Ok(None);
+        }
+        let mut data = Vec::new();
+        if std::fs::File::open(real)
+            .and_then(|file| file.take(max + 1).read_to_end(&mut data))
+            .is_err()
+            || data.len() as u64 > max
+        {
+            return Ok(None);
+        }
+        let hash = hex::encode(Sha256::digest(&data));
+        if self.source_hash(path)?.as_ref() != Some(&hash) {
+            return Ok(None);
+        }
+        Ok(Some((data, hash)))
+    }
+
     fn source_hash(&self, file_path: &str) -> Result<Option<String>> {
         self.store.get_file_hash(file_path)
     }
@@ -1769,7 +2302,7 @@ impl CodeFactsRegistry {
         if let Some(default_root) = default_root {
             let root = canonical_repository_root(&default_root)?;
             let state_path = default_state_path.unwrap_or_else(|| default_database_path(&root));
-            let facts = CodeFacts::open_with_lsp(&root, &state_path, lsp_mode)?;
+            let facts = CodeFacts::open_canonical(root.clone(), state_path, lsp_mode)?;
             registry.default_root = Some(root.clone());
             registry.projects.insert(root, facts);
         }
@@ -1791,7 +2324,7 @@ impl CodeFactsRegistry {
 
         if !self.projects.contains_key(&root) {
             let state_path = default_database_path(&root);
-            let facts = CodeFacts::open_with_lsp(&root, &state_path, self.lsp_mode)?;
+            let facts = CodeFacts::open_canonical(root.clone(), state_path, self.lsp_mode)?;
             self.projects.insert(root.clone(), facts);
         }
         self.projects.get(&root).ok_or_else(|| {
@@ -1823,6 +2356,23 @@ pub fn default_database_path(root: &Path) -> PathBuf {
 
 // resolve_symbol has already filtered by file_path. Keep the hints the
 // same size so changing the route cannot displace a bounded candidate.
+fn call_scope(edge: &CodeEdge) -> Option<&str> {
+    edge.metadata
+        .as_ref()?
+        .get("call_scope")
+        .map(String::as_str)
+}
+fn call_position(edge: &CodeEdge) -> Option<String> {
+    edge.metadata.as_ref()?.get("call_position").cloned()
+}
+fn receiver_binding(edge: &CodeEdge) -> Option<String> {
+    edge.metadata
+        .as_ref()
+        .filter(|m| !m.contains_key("confidence"))
+        .and_then(|m| m.get("receiver_hint"))
+        .cloned()
+}
+
 fn ambiguity_hint(matches: &[SymbolFact]) -> &'static str {
     if matches
         .windows(2)
@@ -1837,7 +2387,15 @@ fn ambiguity_hint(matches: &[SymbolFact]) -> &'static str {
 enum SymbolResolution {
     NotFound,
     Ambiguous(Vec<SymbolFact>),
-    One(CodeNode),
+    One(CodeNode, Option<MethodDecorator>),
+}
+
+/// Syntax explaining why a decorated method was selected. The line is in
+/// the file pinned by definition.evidence. No runtime binding is implied.
+#[derive(Serialize)]
+struct MethodDecorator {
+    syntax: &'static str,
+    line: u32,
 }
 
 fn freshness(result: IndexResult, repository_root: String, generation: i64) -> Freshness {
@@ -2075,6 +2633,15 @@ fn query_tokens(query: &str) -> Vec<&str> {
         .split(|character: char| !character.is_alphanumeric() && character != '_')
         .filter(|token| !token.is_empty())
         .collect()
+}
+
+// Stable across pages: keep original order within each confidence tier.
+fn prioritize_static(edges: &mut [CodeEdge]) {
+    edges.sort_by_key(|edge| {
+        edge.metadata
+            .as_ref()
+            .is_some_and(|m| m.get("confidence").is_some_and(|v| v == "heuristic"))
+    });
 }
 
 fn is_identifier_anchor(token: &str) -> bool {
@@ -2449,10 +3016,13 @@ mod tests {
             .expect("open source-backed facts");
         facts.map().expect("seed source hash");
         let node = match facts
-            .resolve_symbol(&RustImplProjection::default(), "target", Some("lib.rs"))
+            .resolve_symbol_at(
+                &RustImplProjection::default(),
+                DefinitionQuery::named("target", Some("lib.rs")),
+            )
             .expect("resolve indexed symbol")
         {
-            SymbolResolution::One(node) => node,
+            SymbolResolution::One(node, _) => node,
             _ => panic!("target should resolve exactly"),
         };
 
@@ -2476,10 +3046,13 @@ mod tests {
             CodeFacts::open(repository.path(), repository.path().join("facts.sqlite")).unwrap();
         facts.map().unwrap();
         let mut node = match facts
-            .resolve_symbol(&RustImplProjection::default(), "target", Some("target.ts"))
+            .resolve_symbol_at(
+                &RustImplProjection::default(),
+                DefinitionQuery::named("target", Some("target.ts")),
+            )
             .unwrap()
         {
-            SymbolResolution::One(node) => node,
+            SymbolResolution::One(node, _) => node,
             _ => panic!("target should resolve exactly"),
         };
         let start = node.start_column;

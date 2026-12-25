@@ -64,9 +64,141 @@ impl CodeParser {
             .set_language(&ts_lang)
             .map_err(|e| CodeFactsError::Parse(format!("Language version mismatch: {e}")))?;
 
-        parser.parse(content, None).ok_or_else(|| {
+        let tree = parser.parse(content, None).ok_or_else(|| {
             CodeFactsError::Parse("tree-sitter returned None (timeout or cancellation)".into())
-        })
+        })?;
+        if language == Language::Rust && tree.root_node().has_error() && content.contains("try!(") {
+            if let Some(recovered) = Self::rust_macro_tree(&mut parser, &tree, content) {
+                return Ok(recovered);
+            }
+        }
+        if matches!(language, Language::TypeScript | Language::Tsx)
+            && tree.root_node().has_error()
+            && content.contains("(using ")
+        {
+            if let Some(clean) = Self::resource_loop_tree(&mut parser, content) {
+                return Ok(clean);
+            }
+        }
+        Ok(tree)
+    }
+
+    /// TypeScript's grammar accepts resource declarations but can lose the
+    /// whole class at for (using ... of ...). Parse that head as an equally
+    /// wide block-scoped binding. Require a clean tree and verify every
+    /// replacement as an actual loop token, never a string, comment or key.
+    /// Evidence and ranges always refer to the unmodified source. No call to
+    /// Symbol.dispose or asynchronous cleanup is inferred.
+    fn resource_loop_tree(
+        parser: &mut tree_sitter::Parser,
+        src: &str,
+    ) -> Option<tree_sitter::Tree> {
+        let mut edits = Vec::new();
+        for (at, _) in src.match_indices("(using ") {
+            let prefix = src[..at].trim_end_matches([' ', '\t']);
+            let before = prefix
+                .strip_suffix("for await")
+                .or_else(|| prefix.strip_suffix("for"));
+            if before.is_none() {
+                continue;
+            }
+            if edits.len() >= 32 {
+                return None;
+            }
+            edits.push(at + 1);
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        let mut view = src.as_bytes().to_vec();
+        for &at in &edits {
+            view[at..at + 5].copy_from_slice(b"const");
+        }
+        let tree = parser.parse(&view, None)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        for at in edits {
+            let token = root.descendant_for_byte_range(at, at + 5)?;
+            let stmt = token.parent()?;
+            let id = stmt.child_by_field_name("left")?;
+            if token.kind() != "const"
+                || token.byte_range() != (at..at + 5)
+                || stmt.kind() != "for_in_statement"
+                || stmt.child_by_field_name("operator")?.kind() != "of"
+                || id.kind() != "identifier"
+                || matches!(&src[id.byte_range()], "of" | "async" | "await")
+                || src[id.byte_range()].contains('\\')
+                || !src[at + 5..id.start_byte()]
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t'))
+            {
+                return None;
+            }
+        }
+        Some(tree)
+    }
+
+    /// The Rust grammar treats the legacy `try!` macro as the beginning
+    /// of a try block. Accept only exact recovery tokens in bodies with a
+    /// local macro definition. Parsing a same-width identifier keeps all
+    /// spans valid for extraction against the original, unmodified source.
+    fn rust_macro_tree(
+        parser: &mut tree_sitter::Parser,
+        tree: &tree_sitter::Tree,
+        src: &str,
+    ) -> Option<tree_sitter::Tree> {
+        let root = tree.root_node();
+        let declaration = root.named_children(&mut root.walk()).find(|n| {
+            n.kind() == "macro_definition"
+                && !n.has_error()
+                && n.child_by_field_name("name")
+                    .is_some_and(|i| i.utf8_text(src.as_bytes()) == Ok("try"))
+        })?;
+        let mut edits = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.is_error() || node.is_missing() {
+                if node.start_byte() < declaration.end_byte()
+                    || edits.len() >= 128
+                    || !node.is_error()
+                    || node.utf8_text(src.as_bytes()).ok()? != "try!"
+                    || !matches!(node.parent()?.kind(), "let_declaration" | "block")
+                    || src.as_bytes().get(node.end_byte()) != Some(&b'(')
+                {
+                    return None;
+                }
+                edits.push(node.start_byte());
+            } else {
+                stack.extend(node.children(&mut node.walk()).filter(|n| n.has_error()));
+            }
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        let mut bytes = src.as_bytes().to_vec();
+        for &i in &edits {
+            bytes[i] = b'x';
+        }
+        let parsed = parser.parse(&bytes, None)?;
+        let root = parsed.root_node();
+        if root.has_error() {
+            return None;
+        }
+        for i in edits {
+            let node = root.descendant_for_byte_range(i, i + 3)?;
+            let invocation = node.parent()?;
+            if node.kind() != "identifier"
+                || node.byte_range() != (i..i + 3)
+                || invocation.kind() != "macro_invocation"
+                || invocation.start_byte() != i
+                || invocation.child_by_field_name("macro") != Some(node)
+            {
+                return None;
+            }
+        }
+        Some(parsed)
     }
 
     /// Return the native `tree_sitter::Language` for a [`Language`] variant.
@@ -1844,6 +1976,34 @@ in {
             let detected = CodeParser::detect_language(&path);
             let supported = CodeParser::is_supported(&path);
             assert_eq!(detected.is_some(), supported);
+        }
+    }
+}
+
+#[cfg(test)]
+mod resource_loop_tests {
+    use super::*;
+    #[test]
+    fn never_rewrite_non_loop_text_or_mask_broken_code() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&CodeParser::get_ts_language(Language::TypeScript))
+            .unwrap();
+        for text in [
+            "for (using of of db) {}",
+            "for (using a in db) {}",
+            "for (using [a] of db) {}",
+            "for (using a of db) { foo( }",
+            "for (using a of db) {} // for (using a of db)",
+            "const s = 'for (using a of db)';",
+            "const s = `for (using a of db)`;",
+            "for (using {foo} of db) {}",
+            "for (using async of db) {}",
+        ] {
+            assert!(
+                CodeParser::resource_loop_tree(&mut parser, text).is_none(),
+                "{text}"
+            );
         }
     }
 }

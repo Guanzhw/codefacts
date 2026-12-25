@@ -391,3 +391,166 @@ fn omitted_format_preserves_real_continuation_cursors_and_paged_occurrences() {
     );
     has(text(&stale), &["stale_cursor"]);
 }
+
+#[test]
+fn grouped_impact_keeps_occurrences_local_and_preserves_wire_facts() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    fs::create_dir(root.path().join("app")).unwrap();
+    fs::write(root.path().join("app/__init__.py"), "").unwrap();
+    fs::write(
+        root.path().join("app/model.py"),
+        "class Client:\n    def ping(self): pass\n",
+    )
+    .unwrap();
+    for file in ["test_a.py", "test_b.py"] {
+        fs::write(root.path().join(file),
+            "from app import model as api\nclass Runner:\n    def test_ping(self):\n        with timer():\n            c = api.Client()\n            c.ping()\n            c.ping()\n").unwrap();
+    }
+    for modern in [false, true] {
+        let mut mcp = Mcp::new(root.path(), &state.path().join("facts.sqlite"), modern);
+        let args = json!({"symbol":"Client.ping","file_path":"app/model.py"});
+        let out = mcp.call("impact", args.clone());
+        let body = text(&out);
+        assert_eq!(body.matches("test_ping@3").count(), 4, "{body}");
+        for word in [
+            "conditional",
+            "test_associated=true",
+            "tree-sitter",
+            "python_constructed",
+            "generation",
+            "coverage",
+            "6:14",
+            "7:14",
+            "truncated: false",
+        ] {
+            assert!(body.contains(word), "{body}");
+        }
+        for file in ["test_a.py", "test_b.py"] {
+            let section = body
+                .split_once(file)
+                .unwrap()
+                .1
+                .split("### ")
+                .next()
+                .unwrap();
+            assert!(
+                section.contains("Client(...)") && section.contains("B1@5"),
+                "{section}"
+            );
+        }
+        for format in ["full", "compact"] {
+            let mut query = args.clone();
+            query["format"] = json!(format);
+            let response = mcp.call("impact", query);
+            let facts = machine(&response);
+            assert_eq!(facts["review"]["sites"].as_array().unwrap().len(), 4);
+            assert_eq!(facts["affected"], json!([]));
+            assert_eq!(facts["tests"], json!([]));
+        }
+        let one = mcp.call("impact", json!({"symbol":"Client.ping","limit":1}));
+        assert!(text(&one).contains("truncated: true"));
+        assert!(text(&one).contains("receiver_binding"));
+    }
+}
+
+#[test]
+fn owner_imports_share_a_heading_but_never_impersonate_method_calls() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let api = "export class Queue {\n pop() {return 1}\n}\n";
+    fs::write(root.path().join("store.ts"), api).unwrap();
+    for (i, kind) in ["", "type ", "", "type ", "", "type ", ""]
+        .iter()
+        .enumerate()
+    {
+        fs::write(
+            root.path().join(format!("第 {i} 次使用.ts")),
+            format!("// consumer\nimport {kind}{{Queue}} from './store';\n"),
+        )
+        .unwrap();
+    }
+    let id = "method:store.ts:pop:2";
+    for modern in [false, true] {
+        let mut mcp = Mcp::new(root.path(), &state.path().join("db"), modern);
+        let view = |limit: usize| json!({"symbol":id,"limit":limit,"max_depth":1});
+        let mut args = view(50);
+        let rendered = mcp.call("impact", args.clone());
+        let md = text(&rendered);
+        has(
+            md,
+            &[
+                "## affected",
+                "file_imports",
+                "es_type_imported_owner",
+                "es_imported_owner",
+                "reverse",
+                "index-file-snapshot",
+                "static",
+                "owner",
+                "Imports alone do not establish method calls",
+                "test_associated",
+                "distance",
+                id,
+                "exhausted",
+            ],
+        );
+        args["format"] = json!("full");
+        let raw = mcp.call("impact", args.clone());
+        let full = machine(&raw);
+        let rows = full["affected"].as_array().unwrap();
+        assert_eq!(rows.len(), 7, "{full}");
+        let at = table_column(md, "file_imports", "import_at");
+        let why = table_column(md, "file_imports", "resolution");
+        let rank = table_column(md, "file_imports", "entry");
+        assert_eq!(at.len(), rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let path = row["symbol"]["evidence"]["file_path"].as_str().unwrap();
+            assert_eq!(row["witness"]["kind"], "imports");
+            assert_eq!(row["witness"]["to"]["id"], id);
+            assert_eq!(at[i], format!("{path}:2"));
+            assert_eq!(why[i], row["witness"]["resolution"]);
+            assert_eq!(rank[i], (i + 1).to_string());
+            assert_eq!(md.matches(path).count(), 1, "{md}");
+            assert_eq!(
+                row["witness"]["evidence"]["source_hash"]
+                    .as_str()
+                    .unwrap()
+                    .len(),
+                64
+            );
+        }
+        assert_eq!(full["tests"], json!([]));
+        args["format"] = json!("compact");
+        let compact = mcp.call("impact", args);
+        assert!(machine(&compact)["affected"].is_array());
+        has(
+            text(&mcp.call("impact", view(5))),
+            &[
+                "file_imports",
+                "truncated: true",
+                "node_limit_reached: true",
+            ],
+        );
+        let tiny = mcp.call("impact", view(1));
+        let tiny = text(&tiny);
+        assert!(
+            tiny.contains("imports @") && !tiny.contains("file_imports"),
+            "{tiny}"
+        );
+        fs::write(
+            root.path().join("store.ts"),
+            format!("{api}export function take(){{const x=new Queue();return x.pop()}}"),
+        )
+        .unwrap();
+        let mixed = mcp.call("impact", view(50));
+        let mixed = text(&mixed);
+        assert!(
+            mixed.contains("calls @")
+                && mixed.contains("imports @")
+                && !mixed.contains("file_imports"),
+            "{mixed}"
+        );
+        fs::write(root.path().join("store.ts"), api).unwrap();
+    }
+}

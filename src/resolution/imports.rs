@@ -10,14 +10,17 @@
 //!    - Resolve the path relative to the importing file's directory
 //!    - Try common extension patterns (.ts, .tsx, .js, .jsx, .py, /index.ts, etc.)
 //!    - If the resolved file exists in indexed files, create cross-file edges
-//! 2. When imported names are specified (e.g., `import { foo, bar } from './utils'`):
+//! 2. In JS/TS, match an import clause to a direct export or local alias in
+//!    the resolved module. Owner imports describe file-level dependencies.
+//! 3. For legacy metadata with names are specified (e.g., `import { foo, bar } from './utils'`):
 //!    - Create direct `Imports` edges from the importing file to each named symbol
-//! 3. When no names are specified (e.g., `import * as utils from './utils'`):
+//! 4. For legacy metadata where no names are specified (e.g., `import * as utils from './utils'`):
 //!    - Create an `Imports` edge from the file to all exported symbols in the target
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, PathBuf};
 
+use crate::indexer::ts_receiver::esm::{Clause, Exports};
 use crate::types::{CodeEdge, CodeNode, EdgeKind, UnresolvedRef};
 
 /// Result of import resolution: both successfully resolved edges and
@@ -63,6 +66,22 @@ pub fn resolve_imports(
     node_index: &HashMap<String, Vec<&CodeNode>>,
     nodes_by_file: &HashMap<String, Vec<&CodeNode>>,
 ) -> ImportResolutionResult {
+    resolve_with_exports(
+        edges,
+        indexed_files,
+        node_index,
+        nodes_by_file,
+        &HashMap::new(),
+    )
+}
+
+pub(crate) fn resolve_with_exports(
+    edges: &[CodeEdge],
+    indexed_files: &HashSet<String>,
+    node_index: &HashMap<String, Vec<&CodeNode>>,
+    nodes_by_file: &HashMap<String, Vec<&CodeNode>>,
+    exports: &HashMap<String, Exports>,
+) -> ImportResolutionResult {
     let mut resolved_edges = Vec::new();
     let mut unresolved_refs = Vec::new();
 
@@ -79,7 +98,9 @@ pub fn resolve_imports(
 
         // Determine if this is a resolvable import
         let importing_file = edge.file_path.as_str();
-        let resolved_path = if is_relative_import(specifier) {
+        let resolved_path = if is_relative_import(specifier)
+            || (matches!(specifier, "." | "..") && Clause::read(edge).is_some())
+        {
             // Resolve relative imports (./  ../)
             match resolve_specifier(importing_file, specifier, indexed_files) {
                 Some(p) => p,
@@ -118,6 +139,29 @@ pub fn resolve_imports(
         };
 
         // Extract imported names from metadata
+        if let Some(clause) = Clause::read(edge) {
+            if let (Some(module), Some(nodes)) = (
+                exports.get(&resolved_path),
+                nodes_by_file.get(&resolved_path),
+            ) {
+                for (node, resolution) in module.select(&clause, nodes) {
+                    resolved_edges.push(CodeEdge {
+                        source: edge.source.clone(),
+                        target: node.id.clone(),
+                        kind: EdgeKind::Imports,
+                        file_path: edge.file_path.clone(),
+                        line: edge.line,
+                        target_name: None,
+                        metadata: Some(HashMap::from([
+                            ("resolved".into(), resolved_path.clone()),
+                            ("resolution".into(), resolution.into()),
+                        ])),
+                    });
+                }
+            }
+            continue;
+        }
+
         let imported_names: Vec<&str> = edge
             .metadata
             .as_ref()
@@ -173,10 +217,7 @@ pub fn resolve_imports(
                     // Second try: look up in global node index
                     if let Some(candidates) = node_index.get(*name) {
                         // Prefer the candidate from the resolved file
-                        let best = candidates
-                            .iter()
-                            .find(|n| n.file_path == resolved_path)
-                            .or_else(|| candidates.first());
+                        let best = candidates.iter().find(|n| n.file_path == resolved_path);
 
                         if let Some(target) = best {
                             resolved_edges.push(CodeEdge {
@@ -251,9 +292,67 @@ fn resolve_specifier(
         format!("{}/{}", importing_dir, specifier)
     };
 
+    let mut depth = 0usize;
+    for component in PathBuf::from(&joined).components() {
+        match component {
+            Component::ParentDir => depth = depth.checked_sub(1)?,
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
     let normalized = normalize_path(&joined);
+    if matches!(specifier, "." | "..")
+        || specifier.ends_with("/.")
+        || specifier.ends_with("/..")
+        || specifier.ends_with('/')
+    {
+        let prefix = if normalized.is_empty() {
+            String::new()
+        } else {
+            format!("{normalized}/")
+        };
+        let mut files = [
+            "index.ts",
+            "index.tsx",
+            "index.d.ts",
+            "index.js",
+            "index.jsx",
+        ]
+        .map(|end| format!("{prefix}{end}"))
+        .into_iter()
+        .filter(|p| indexed_files.contains(p));
+        let first = files.next()?;
+        return files.next().is_none().then_some(first);
+    }
 
-    resolve_indexed_path(&normalized, indexed_files)
+    let result = resolve_indexed_path(&normalized, indexed_files);
+    if result.is_some()
+        || !(importing_file.ends_with(".ts") || importing_file.ends_with(".tsx"))
+        || !crate::indexer::ts_receiver::typed::dotted_stem(&normalized)
+    {
+        return result;
+    }
+    // A dotted TS stem like user.repo is legal. Reject competing paths and
+    // runtime extensions, e.g. missing.js must not select missing.js.ts.
+    let mut paths = [
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".d.ts",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.jsx",
+    ]
+    .map(|ext| format!("{normalized}{ext}"))
+    .into_iter()
+    .filter(|p| indexed_files.contains(p));
+    let file = paths.next()?;
+    paths.next().is_none().then_some(file)
 }
 
 /// Resolve a path alias to an actual indexed file path.

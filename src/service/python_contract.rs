@@ -6,8 +6,13 @@ use crate::indexer::parser::CodeParser;
 use crate::types::Language;
 use tree_sitter::Node;
 
+pub(super) struct PythonContract {
+    pub method: CodeNode,
+    pub base_calls: HashSet<String>,
+}
+
 impl CodeFacts {
-    pub(super) fn python_parent_method(&self, method: &CodeNode) -> Result<Option<CodeNode>> {
+    pub(super) fn python_parent_method(&self, method: &CodeNode) -> Result<Option<PythonContract>> {
         if method.language != Language::Python
             || method.kind != NodeKind::Method
             || method.name.starts_with("__")
@@ -63,7 +68,15 @@ impl CodeFacts {
         if !direct_binding(tree.root_node(), source.text.as_bytes(), &child, &parent) {
             return Ok(None);
         }
-        Ok(candidates.pop())
+        let base_calls = crate::indexer::python_receiver::review::base_call_tokens(
+            tree.root_node(),
+            &source.text,
+            child.start_line,
+            &method.name,
+        );
+        Ok(candidates
+            .pop()
+            .map(|method| PythonContract { method, base_calls }))
     }
 }
 

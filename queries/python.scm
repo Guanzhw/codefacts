@@ -51,13 +51,15 @@
 ; ---------------------------------------------------------------------------
 ; Import statements
 ; ---------------------------------------------------------------------------
-; import foo
+; Record module dependencies, without attributing every member to the importer.
 (import_statement
-  name: (dotted_name) @imported_name) @import
+  name: [
+    (dotted_name) @python_module
+    (aliased_import name: (dotted_name) @python_module)
+  ]) @import
 
-; from foo import bar
 (import_from_statement
-  module_name: (dotted_name) @source) @import
+  module_name: [(dotted_name) (relative_import)] @python_module) @import
 
 ; from foo import bar, baz  – capture individual names
 (import_from_statement
@@ -76,13 +78,7 @@
 (call
   function: (identifier) @name) @reference.call
 
-; Method calls: obj.method()
-(call
-  function: (attribute
-    object: (identifier) @object
-    attribute: (identifier) @method)) @reference.call
-
-; Chained method calls: obj.a.method()
+; Capture each member token once, including chained receivers.
 (call
   function: (attribute
     attribute: (identifier) @method)) @reference.method_call

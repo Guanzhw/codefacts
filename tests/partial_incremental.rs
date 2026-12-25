@@ -378,3 +378,192 @@ fn partial_migration_rolls_back_pruning_replacements_marker_and_generation_toget
         0
     );
 }
+
+fn import_rows(conn: &Connection) -> Vec<String> {
+    let mut q = conn
+        .prepare(
+            "SELECT file_path || ':' || line || ':' || source_id || ':' || target_id
+         FROM edges WHERE type='imports' UNION ALL
+         SELECT file_path || ':' || line || ':' || source_id || ':?' || specifier
+         FROM unresolved_refs ORDER BY 1",
+        )
+        .unwrap();
+    let rows = q.query_map([], |row| row.get(0)).unwrap();
+    rows.collect::<Result<Vec<_>, _>>().unwrap()
+}
+
+#[test]
+fn stable_body_edits_keep_other_imports_and_recheck_all_on_changes() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let db = state.path().join("index.db");
+    let a = root.path().join("a.ts");
+    let b = root.path().join("b.ts");
+    let other = root.path().join("other.ts");
+    let entry = root.path().join("entry.ts");
+    fs::write(&a, "export function greet() { return 1; }").unwrap();
+    fs::write(&b, "export function greet() { return 3; }").unwrap();
+    let source = "import { greet } from './a';\nimport { read } from './missing';\nexport function run() { return greet(); }";
+    fs::write(&entry, source).unwrap();
+    fs::write(&other, source.replace("run", "useIt")).unwrap();
+    let refresh = || {
+        // Reopen after every edit, including the full rebuild for comparison.
+        let incremental = CodeFacts::open_with_lsp(root.path(), &db, LspMode::Off).unwrap();
+        incremental.refresh().unwrap();
+        let clean = tempdir().unwrap();
+        let scratch = clean.path().join("fresh.db");
+        let rebuilt = CodeFacts::open_with_lsp(root.path(), &scratch, LspMode::Off).unwrap();
+        rebuilt.refresh().unwrap();
+        let actual = import_rows(&Connection::open(&db).unwrap());
+        assert_eq!(actual, import_rows(&Connection::open(&scratch).unwrap()));
+        actual
+    };
+    let rows = refresh();
+    assert!(rows
+        .iter()
+        .any(|s| s.contains("other.ts:") && s.contains("a.ts:greet")));
+    assert!(rows
+        .iter()
+        .any(|s| s.contains("other.ts:") && s.contains("?./missing")));
+    let unchanged_ids = || {
+        Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT id FROM edges WHERE type='imports'
+                     AND file_path='other.ts' AND target_id NOT LIKE 'module:%'),
+                    (SELECT id FROM unresolved_refs WHERE file_path='other.ts')",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let ids = unchanged_ids();
+    fs::write(&a, "export function greet() { return 2; }").unwrap();
+    assert_eq!(refresh(), rows);
+    assert_eq!(unchanged_ids(), ids);
+    fs::write(
+        &entry,
+        source.replace("./a", "./b").replace("missing", "unknown"),
+    )
+    .unwrap();
+    let switched = refresh();
+    assert!(switched
+        .iter()
+        .any(|s| s.starts_with("entry.ts:") && s.contains("b.ts:greet")));
+    assert!(switched
+        .iter()
+        .any(|s| s.starts_with("entry.ts:") && s.contains("?./unknown")));
+    let missing = root.path().join("missing.ts");
+    fs::write(&missing, "export function read() {}").unwrap();
+    assert!(!refresh().iter().any(|s| s.contains("?./missing")));
+    fs::rename(&missing, root.path().join("unknown.ts")).unwrap();
+    assert!(!refresh().iter().any(|s| s.contains("?./unknown")));
+    fs::write(&a, "export function renamed() { return 2; }").unwrap();
+    refresh();
+    fs::remove_file(&b).unwrap();
+    assert!(refresh().iter().any(|s| s.ends_with("?./b")));
+}
+
+#[test]
+fn import_reuse_requires_a_complete_previous_snapshot() {
+    let root = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let db = state.path().join("facts.sqlite");
+    let facts = CodeFacts::open_with_lsp(root.path(), &db, LspMode::Off).unwrap();
+    let main = root.path().join("main.ts");
+    let sibling = root.path().join("sibling.ts");
+    let omitted = root.path().join("omitted.rs");
+    fs::write(
+        root.path().join("provider.ts"),
+        "export function greet() {}",
+    )
+    .unwrap();
+    fs::write(
+        &main,
+        "import { greet } from './provider';\nexport function run() { greet(); }",
+    )
+    .unwrap();
+    fs::write(&sibling, "export function value() { return 1; }").unwrap();
+    fs::write(&omitted, vec![b'x'; TOO_LARGE]).unwrap();
+    assert_eq!(facts.refresh().unwrap().files_too_large, 1);
+    let conn = Connection::open(&db).unwrap();
+    let id = || {
+        conn.query_row("SELECT id FROM edges WHERE type='imports' AND file_path='main.ts' AND target_id NOT LIKE 'module:%'", [], |row| row.get::<_,i64>(0)).unwrap()
+    };
+    let previous = id();
+    fs::remove_file(&omitted).unwrap();
+    fs::write(&sibling, "export function value() { return 2; }").unwrap();
+    facts.refresh().unwrap();
+    let recovered = id();
+    assert_ne!(recovered, previous);
+    fs::write(&sibling, "export function value() { return 3; }").unwrap();
+    facts.refresh().unwrap();
+    assert_eq!(id(), recovered);
+}
+
+#[test]
+fn multi_file_refresh_rechecks_bytes_membership_and_failed_reads() {
+    let repo = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let db = state.path().join("index.sqlite");
+    let file = |i| repo.path().join(format!("m{i}.py"));
+    for i in 0..69 {
+        fs::write(file(i), format!("def answer_{i}(): return 1\n")).unwrap();
+    }
+    let open = || CodeFacts::open_with_lsp(repo.path(), &db, LspMode::Off).unwrap();
+    let facts = open();
+    let first = facts.refresh().unwrap();
+    assert_eq!(first.files_indexed, 69);
+    let warm = facts.refresh().unwrap();
+    assert_eq!(warm.files_unchanged, 69);
+    assert_eq!(warm.generation, first.generation);
+    for i in [0, 3, 4, 27, 63, 64, 68] {
+        let old = fs::metadata(file(i)).unwrap().modified().unwrap();
+        fs::write(file(i), format!("def change_{i}(): return 2\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(file(i))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    fs::rename(file(51), file(130)).unwrap();
+    fs::remove_file(file(23)).unwrap();
+    fs::write(file(2), [0xff]).unwrap();
+    fs::write(file(20), "a".repeat(TOO_LARGE)).unwrap();
+    fs::write(file(111), "def added(): return 1\n").unwrap();
+    let dirty = facts.refresh().unwrap();
+    assert_eq!(dirty.status, "partial");
+    assert_eq!((dirty.files_indexed, dirty.files_unchanged), (9, 58));
+    assert_eq!((dirty.files_too_large, dirty.files_unreadable), (1, 1));
+    assert!(dirty.generation > first.generation);
+    drop(facts);
+    let facts = open();
+    let retry = facts.refresh().unwrap();
+    assert_eq!((retry.files_indexed, retry.files_unchanged), (0, 67));
+    assert_eq!((retry.files_too_large, retry.files_unreadable), (1, 1));
+    assert_eq!(retry.status, "partial");
+    fs::write(file(2), "def restored(): return 3\n").unwrap();
+    fs::remove_file(file(20)).unwrap();
+    let final_state = facts.refresh().unwrap();
+    assert_eq!(final_state.status, "fresh");
+    assert_eq!(
+        (final_state.files_indexed, final_state.files_unchanged),
+        (1, 67)
+    );
+    let conn = Connection::open(&db).unwrap();
+    let count = |sql| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM nodes WHERE name LIKE 'change_%'"),
+        7
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM nodes WHERE file_path IN ('m20.py','m51.py','m23.py')"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM nodes WHERE file_path='m130.py' AND name='answer_51'"),
+        1
+    );
+    assert_eq!(count("SELECT count(*) FROM file_hashes"), 68);
+}

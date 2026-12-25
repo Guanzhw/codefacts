@@ -2,7 +2,9 @@
 
 use serde_json::{Map, Value};
 
+mod direct_calls;
 mod human;
+mod impact_review;
 mod markdown;
 pub(crate) use markdown::render as markdown;
 
@@ -25,7 +27,7 @@ impl Format {
 
     pub(crate) fn text(self, value: &Value) -> String {
         match self {
-            Self::Markdown => markdown(value),
+            Self::Markdown => impact_review::render(value).unwrap_or_else(|| markdown(value)),
             Self::Compact | Self::Full => value.to_string(),
         }
     }
@@ -54,6 +56,7 @@ pub(crate) fn refresh_neighborhood_metadata(value: &mut Value) {
                 let (reason, explanation) = match edge["resolution"].as_str() {
                     Some("unresolved_receiver") => ("unresolved_receiver", "The receiver is not statically bound. This same-name target is a heuristic candidate, not a confirmed call."),
                     Some("polymorphic") => ("polymorphic", "The receiver is not statically bound. Same-name targets are heuristic candidates; multiple targets do not establish runtime dispatch."),
+                    Some("unresolved_import") => ("unresolved_import", "Check the import and export chain before relying on this possible target."),
                     Some("ambiguous_name") => ("ambiguous_name", "The target name is ambiguous. The listed target is one heuristic representative, not a confirmed call."),
                     _ => ("heuristic", "This relationship is a heuristic candidate, not a confirmed static binding."),
                 };

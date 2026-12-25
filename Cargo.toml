@@ -1,6 +1,6 @@
 [package]
 name = "codefacts"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.91"
 authors = ["CodeFacts contributors"]
@@ -72,6 +72,9 @@ hex = "0.4"
 base64 = "0.22"
 ignore = "0.4"
 streaming-iterator = "0.1.9"
+toml = { version = "0.9.8", default-features = false, features = ["parse", "serde", "std"] }
+sha1 = "0.10.6"
+similar = "2.7.0"
 
 [features]
 default = []

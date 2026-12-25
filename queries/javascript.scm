@@ -11,6 +11,9 @@
 (function_declaration
   name: (identifier) @name) @definition.function
 
+(generator_function_declaration
+  name: (identifier) @name) @definition.function
+
 ; Arrow functions and function expressions assigned to variables
 (lexical_declaration
   (variable_declarator
@@ -38,7 +41,7 @@
 ; Method definitions (inside class body)
 ; ---------------------------------------------------------------------------
 (method_definition
-  name: (property_identifier) @name) @definition.method
+  name: [(property_identifier) (private_property_identifier)] @name) @definition.method
 
 ; Callable initializers are checked by the extractor, including parentheses.
 (field_definition
@@ -63,21 +66,10 @@
 ; ---------------------------------------------------------------------------
 ; Import statements
 ; ---------------------------------------------------------------------------
-; import x from "mod"
+; Bind specifiers from this statement, including aliases, type imports
+; and mixed clauses. Separate query matches lose the module source.
 (import_statement
   source: (string) @source) @import
-
-; import { a, b } from "mod"
-(import_statement
-  (import_clause
-    (named_imports
-      (import_specifier
-        name: (identifier) @imported_name))))
-
-; import * as ns from "mod"
-(import_statement
-  (import_clause
-    (namespace_import (identifier) @imported_name)))
 
 ; ---------------------------------------------------------------------------
 ; Export statements
@@ -110,6 +102,22 @@
   function: (member_expression
     property: (property_identifier) @method)) @reference.method_call
 
+; Private names use the enclosing class only.
+(call_expression
+  function: (member_expression
+    property: (private_property_identifier) @method)) @reference.method_call
+
 ; new X()
 (new_expression
   constructor: (identifier) @name) @reference.class
+
+; Module-level var declarations can be exported directly or by a later
+; export list. Leave function-scoped var bindings out of the module index.
+[
+  (program
+    (variable_declaration
+      (variable_declarator name: (identifier) @name value: (_) @value) @definition.variable))
+  (export_statement
+    declaration: (variable_declaration
+      (variable_declarator name: (identifier) @name value: (_) @value) @definition.variable))
+]

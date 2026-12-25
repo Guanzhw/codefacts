@@ -337,6 +337,26 @@ fn native_optional_lsp_handles_reverse_requests_and_utf16_in_each_format() {
             assert!(text.len() <= 16_384);
         }
         let audit = fixture.audit();
+        let workspace = audit.iter().find(|e| e["event"] == "workspace").unwrap();
+        assert!(workspace["rootUri"].as_str().unwrap().ends_with("/project"));
+        assert_eq!(workspace["multiRoot"], true);
+        assert_eq!(
+            workspace["workspaceFolders"][0]["uri"],
+            workspace["rootUri"]
+        );
+        let methods: Vec<_> = audit.iter().filter_map(|e| e["method"].as_str()).collect();
+        assert_eq!(
+            &methods[..4],
+            [
+                "initialize",
+                "initialized",
+                "workspace/didChangeConfiguration",
+                "textDocument/didOpen"
+            ]
+        );
+        assert!(audit.iter().any(
+            |e| e["method"] == "workspace/didChangeConfiguration" && e["settings"] == json!({})
+        ));
         let replies: Vec<_> = audit
             .iter()
             .filter(|event| event["event"] == "reply")
@@ -510,3 +530,88 @@ fn native_optional_lsp_blocked_write_is_bounded_and_terminates_descendants() {
     thread::sleep(Duration::from_millis(150));
     assert_eq!(fs::read(&fixture.heartbeat).unwrap(), heartbeat);
 }
+
+#[test]
+fn bounded_priming_reaches_late_callers_without_promoting_a_spelling_match() {
+    let fixture = Fixture::new(false);
+    for i in 0..65 {
+        fs::write(fixture.root.join(format!("a{i:02}.py")), "x = 1\n").unwrap();
+    }
+    fs::write(
+        fixture.root.join("z_test_direct.py"),
+        "from lib import target\ndef test_direct():\n    return target()\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("z_test_member.py"),
+        "import lib\ndef test_member():\n    return lib.target()\n",
+    )
+    .unwrap();
+    // The mock matches strings too, so a lexical scan in place of indexed
+    // relationships would expose this unrelated file as a false reference.
+    fs::write(fixture.root.join("z_decoy.py"), "label = 'target()'\n").unwrap();
+
+    let mut mcp = Mcp::new(&fixture, "success");
+    let mut first = None;
+    for _ in 0..2 {
+        let body = structured(&mcp.expand(Some("full")));
+        static_facts_survive(&body);
+        let semantic = &body["references"]["semantic"];
+        assert_eq!(semantic["status"], "ok", "{semantic}");
+        let scope = &semantic["workspace"];
+        assert_eq!(scope["indexed_files"], 70);
+        assert_eq!(scope["loaded_files"], 64);
+        assert_eq!(scope["checked_files"], 64);
+        assert_eq!(scope["omitted_files"], 6);
+        assert_eq!(scope["partial"], true);
+        assert!(scope["read_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024);
+
+        let audit = fixture.audit();
+        let opened: Vec<_> = audit
+            .iter()
+            .rev()
+            .take_while(|event| event["event"] != "started")
+            .filter(|event| event["method"] == "textDocument/didOpen")
+            .map(|event| {
+                event["uri"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(opened.len(), 64);
+        assert_eq!(opened.last().unwrap(), "lib.py");
+        assert!(!opened.iter().any(|path| path == "z_decoy.py"));
+        for file in ["z_test_direct.py", "z_test_member.py"] {
+            assert!(
+                opened.iter().any(|path| path == file),
+                "missing {file}: {opened:?}"
+            );
+            assert!(
+                semantic["locations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|site| {
+                        site["evidence"]["file_path"] == file
+                            && site["evidence"]["start_line"] == 3
+                            && site["evidence"]["confidence"] == "semantic"
+                            && site["source_validation"] == "current_hash_and_utf16_range_verified"
+                    }),
+                "{semantic}"
+            );
+        }
+        assert_eq!(first.get_or_insert_with(|| opened.clone()), &opened);
+    }
+    drop(mcp);
+    fixture.assert_processes_stopped();
+}
+
+#[path = "fixtures/impact_review.rs"]
+mod impact_review;
+
+#[path = "fixtures/checked_path.rs"]
+mod checked_path;

@@ -55,7 +55,7 @@ fn go_selector_calls_preserve_receivers_at_the_capture_boundary() {
 }
 
 #[test]
-fn go_receiver_candidates_never_become_confirmed_static_paths_or_impact() {
+fn go_parameters_distinguish_concrete_targets_from_unresolved_interfaces() {
     for second_receiver in [false, true] {
         let source = format!("package fixture\ntype Known struct{{}}\nfunc (k Known) Run() {{}}\n{}type Unknown interface {{ Run() }}\nfunc Caller(other Unknown, known Known) {{\n  other.Run()\n  known.Run()\n  leaf()\n}}\nfunc leaf() {{}}\n", if second_receiver { "type Another struct{}\nfunc (a Another) Run() {}\n" } else { "" });
         let repository = tempdir().unwrap();
@@ -87,47 +87,55 @@ fn go_receiver_candidates_never_become_confirmed_static_paths_or_impact() {
             let id = method["id"].as_str().unwrap();
             let expanded = facts.expand(id, None, Some(50)).unwrap();
             let callers = expanded["callers"].as_array().unwrap();
-            assert_eq!(
-                callers.len(),
-                2,
-                "both receiver sites retain candidate evidence"
-            );
+            let known = id == "method:fixture.go:Run:3";
+            assert_eq!(callers.len(), 1 + usize::from(known));
+            let mut confirmed = 0;
             for caller in callers {
                 assert_eq!(caller["from"]["name"], "Caller");
                 assert_eq!(caller["to"]["id"], id);
-                assert_eq!(caller["evidence"]["confidence"], "heuristic");
                 assert_eq!(caller["evidence"]["source_hash"], expected_hash);
-                assert_eq!(
-                    caller["resolution"],
-                    if second_receiver {
-                        "polymorphic"
-                    } else {
-                        "unresolved_receiver"
-                    }
-                );
+                let line = caller["from"]["evidence"]["start_line"].as_u64().unwrap();
+                if caller["evidence"]["start_line"] == line + 2 {
+                    assert!(known);
+                    assert_eq!(caller["evidence"]["confidence"], "static");
+                    assert_eq!(caller["receiver_binding"], "go_parameter");
+                    confirmed += 1;
+                } else {
+                    assert_eq!(caller["evidence"]["start_line"], line + 1);
+                    assert_eq!(caller["evidence"]["confidence"], "heuristic");
+                    assert_eq!(
+                        caller["resolution"],
+                        if second_receiver {
+                            "polymorphic"
+                        } else {
+                            "unresolved_receiver"
+                        }
+                    );
+                }
             }
+            assert_eq!(confirmed, usize::from(known));
             assert_eq!(
                 facts.path("Caller", id, Some(50)).unwrap()["status"],
-                "no_static_path"
+                if known { "ok" } else { "no_static_path" }
             );
-            assert!(impact(&facts, id)["affected"]
-                .as_array()
-                .unwrap()
-                .is_empty());
+            assert_eq!(
+                impact(&facts, id)["affected"].as_array().unwrap().len(),
+                usize::from(known)
+            );
         }
         let caller = facts.expand("Caller", None, Some(50)).unwrap();
         let callees = caller["callees"].as_array().unwrap();
-        assert_eq!(
-            callees
-                .iter()
-                .filter(|edge| edge["to"]["name"] == "Run")
-                .count(),
-            if second_receiver { 4 } else { 2 }
-        );
-        assert!(callees
+        let runs = callees
             .iter()
-            .filter(|edge| edge["to"]["name"] == "Run")
-            .all(|edge| edge["evidence"]["confidence"] == "heuristic"));
+            .filter(|e| e["to"]["name"] == "Run")
+            .collect::<Vec<_>>();
+        assert_eq!(runs.len(), if second_receiver { 3 } else { 2 });
+        assert_eq!(
+            runs.iter()
+                .filter(|e| e["evidence"]["confidence"] == "static")
+                .count(),
+            1
+        );
         assert_eq!(
             facts.path("Caller", "leaf", Some(50)).unwrap()["status"],
             "ok"
@@ -144,11 +152,23 @@ fn go_receiver_candidates_never_become_confirmed_static_paths_or_impact() {
                 ..Default::default()
             })
             .unwrap();
-        assert!(exploration.contains("receiver unresolved"), "{exploration}");
+        // A single definition is shown once, at the proven call. A second
+        // definition is reachable only from the unresolved interface site.
+        if second_receiver {
+            assert!(exploration.contains("receiver unresolved"), "{exploration}");
+        }
         let caller_line = caller["definition"]["evidence"]["start_line"]
             .as_u64()
             .unwrap();
-        for call_line in [caller_line + 1, caller_line + 2] {
+        {
+            assert!(
+                exploration.contains(&format!(
+                    "direct static callee at fixture.go:{}",
+                    caller_line + 2
+                )),
+                "{exploration}"
+            );
+            let call_line = caller_line + 1;
             assert!(
                 !exploration.contains(&format!("direct static callee at fixture.go:{call_line}")),
                 "{exploration}"

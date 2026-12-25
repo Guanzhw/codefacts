@@ -699,7 +699,7 @@ fn refresh_rebinds_static_calls_when_a_new_definition_appears() {
     fs::create_dir_all(repository.path().join("src")).expect("source directory");
     fs::write(
         repository.path().join("src/main.ts"),
-        "export function processInput(value: string) { return validate(value); }\n",
+        "import {validate} from './utils'; export function processInput(value: string) { return validate(value); }\n",
     )
     .expect("initial TypeScript fixture");
     let facts = CodeFacts::open(repository.path(), repository.path().join("external.sqlite"))
@@ -1095,7 +1095,7 @@ fn incremental_refresh_rebinds_one_changed_definition_without_reparsing_callers(
     fs::create_dir_all(repository.path().join("src")).expect("source directory");
     fs::write(
         repository.path().join("src/caller.ts"),
-        "export function entry() { return target(); }\n",
+        "import {target} from './target'; export function entry() { return target(); }\n",
     )
     .expect("caller fixture");
     fs::write(
@@ -1529,15 +1529,11 @@ fn ambiguous_direct_calls_stay_heuristic_without_graph_fanout() {
         .iter()
         .find(|callee| callee["to"]["name"] == "target")
         .expect("unique target after removal");
-    assert_eq!(rebound_target["evidence"]["confidence"], "static");
-    assert!(!rebound_target
-        .as_object()
-        .unwrap()
-        .contains_key("resolution"));
-    let rebound_path = facts
-        .path("entry", "target", Some(20))
-        .expect("static path after duplicate removal");
-    assert_eq!(rebound_path["status"], "ok");
+    // Even a unique export remains out of scope until it is imported.
+    assert_eq!(rebound_target["evidence"]["confidence"], "heuristic");
+    assert_eq!(rebound_target["resolution"], "unresolved_import");
+    let rebound_path = facts.path("entry", "target", Some(20)).unwrap();
+    assert_eq!(rebound_path["status"], "no_static_path");
 }
 
 #[test]
@@ -1563,6 +1559,25 @@ mod tests {
     let expanded = facts
         .expand("run_tool_call_loop", Some("lib.rs"), Some(20))
         .expect("expand production function");
+    // In the original fixture a bare parent function in a child module
+    // had no import (rustc E0425). Retain it as the negative control.
+    assert!(
+        expanded["tests"].as_array().unwrap().is_empty(),
+        "{expanded}"
+    );
+    let file = repository.path().join("lib.rs");
+    let source = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        source.replace(
+            "mod tests {",
+            "mod tests {\n    use super::run_tool_call_loop;",
+        ),
+    )
+    .unwrap();
+    let expanded = facts
+        .expand("run_tool_call_loop", Some("lib.rs"), Some(20))
+        .unwrap();
     assert!(expanded["tests"]
         .as_array()
         .expect("related tests")

@@ -20,6 +20,19 @@ pub(super) struct RustImplProjection {
     owners: RefCell<BTreeMap<RustImplOwnerKey, (String, Arc<RustImplMembership>)>>,
 }
 
+pub(super) fn matches_selector(node: &CodeNode, selector: &str) -> bool {
+    if node.language != crate::types::Language::Rust || node.kind != crate::types::NodeKind::Method
+    {
+        return false;
+    }
+    node.rust_impl
+        .as_ref()
+        .is_some_and(|owner| match &owner.trait_name {
+            None => owner.receiver == selector,
+            Some(contract) => selector == format!("<{} as {contract}>", owner.receiver),
+        })
+}
+
 impl RustImplProjection {
     pub fn register(&self, node: &CodeNode) -> Option<RustImplReference> {
         let owner = node.rust_impl.as_ref()?;
@@ -40,6 +53,9 @@ impl RustImplProjection {
             .as_object_mut()
             .expect("workflow response")
             .remove("rust_impl_owners");
+        if self.owners.borrow().is_empty() {
+            return response;
+        }
         let mut referenced = BTreeSet::new();
         collect_refs(&response, &mut referenced);
         if !referenced.is_empty() {

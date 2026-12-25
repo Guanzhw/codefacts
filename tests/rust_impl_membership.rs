@@ -219,6 +219,39 @@ fn same_line_methods_keep_existing_unique_ids_and_call_owners() {
 }
 
 #[test]
+fn unit_where_predicates_do_not_invalidate_sibling_methods() {
+    let source = "trait Test {} impl Test for () {}\nstruct S;\nimpl S { fn run(&self) { self.end() } fn end(&self) {} fn generic() where (): Test {} }";
+    let methods = |code: &str| {
+        let tree = CodeParser::new().parse(code, Language::Rust).unwrap();
+        Extractor::extract_nodes(&tree, "fixture.rs", Language::Rust, code)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == NodeKind::Method && n.name == "run")
+            .map(|n| n.rust_impl)
+            .collect::<Vec<_>>()
+    };
+    let found = methods(source);
+    assert_eq!(found.len(), 1);
+    let owner = found[0]
+        .as_ref()
+        .expect("unit type is valid on a where predicate");
+    assert_eq!((owner.receiver.as_str(), owner.start_line), ("S", 3));
+    for broken in [
+        source.replace("Test {} }", "Test { let b = ; } }"),
+        source.replace("(): Test", "(): "),
+        source.replace("(): Test", "(,): Test"),
+        source.replace("(): Test", "(i64, ,): Test"),
+        source.replace("(): Test", "(): Test, : Test"),
+        source.replace("(): Test", "((): Test"),
+        source.replace("fn end(&self)", "fn end(&self, item: )"),
+    ] {
+        let found = methods(&broken);
+        assert_eq!(found.len(), 1, "{broken}");
+        assert!(found[0].is_none(), "{broken}");
+    }
+}
+
+#[test]
 fn recovered_impl_syntax_does_not_emit_partial_membership() {
     let source = "impl P { fn run() { let broken = ; } }";
     let tree = CodeParser::new().parse(source, Language::Rust).unwrap();
@@ -384,6 +417,8 @@ fn version_ten_refresh_rebuilds_membership_atomically_and_then_returns_to_increm
         facts.refresh().unwrap().generation
     };
     let conn = Connection::open(&database).unwrap();
+    let current_version = metadata(&conn, "fact_extraction_version");
+    assert_ne!(current_version, "10");
     let before_ids: Vec<String> = conn
         .prepare("SELECT id FROM nodes ORDER BY id")
         .unwrap()
@@ -398,7 +433,7 @@ fn version_ten_refresh_rebuilds_membership_atomically_and_then_returns_to_increm
     )
     .unwrap();
     let facts = CodeFacts::open_with_lsp(repository.path(), &database, LspMode::Off).unwrap();
-    assert_eq!(metadata(&conn, "fact_extraction_version"), "13");
+    assert_eq!(metadata(&conn, "fact_extraction_version"), current_version);
     assert_eq!(metadata(&conn, "full_reindex_required"), "1");
     conn.execute_batch("CREATE TRIGGER abort_impl_refresh BEFORE UPDATE OF value ON index_metadata WHEN OLD.key='generation' BEGIN SELECT RAISE(ABORT, 'injected impl refresh failure'); END;").unwrap();
     assert!(facts

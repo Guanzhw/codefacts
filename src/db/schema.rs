@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 /// complete or changes their meaning even though the SQLite table shape is
 /// unchanged. Existing indexes then make one safe full source pass instead of
 /// silently serving pre-change facts from unchanged file hashes.
-const FACT_EXTRACTION_VERSION: &str = "13";
+const FACT_EXTRACTION_VERSION: &str = "174";
 
 // ---------------------------------------------------------------------------
 // DDL constants — kept as separate strings so each statement can be executed
@@ -38,6 +38,22 @@ CREATE TABLE IF NOT EXISTS nodes (
   body_in_signature INTEGER NOT NULL DEFAULT 0
 )";
 
+const CREATE_JS_DELEGATION: &str = "
+CREATE TABLE IF NOT EXISTS js_exports (
+  file_path TEXT, member TEXT, line INTEGER, col INTEGER,
+  PRIMARY KEY (file_path, member)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS js_delegates (
+  file_path TEXT, receiver TEXT, target TEXT, member TEXT, line INTEGER, anchors TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_js_delegates ON js_delegates(file_path, target, member);
+CREATE TABLE IF NOT EXISTS js_wiring (
+  file_path TEXT, facade TEXT, implementation TEXT, target TEXT, line INTEGER, anchors TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_js_wiring_file ON js_wiring(file_path);
+CREATE INDEX IF NOT EXISTS idx_js_wiring_target ON js_wiring(implementation, file_path, line);
+";
+
 const CREATE_RUST_IMPL_OWNERS: &str = "\
 CREATE TABLE IF NOT EXISTS rust_impl_owners (
   id INTEGER PRIMARY KEY,
@@ -62,6 +78,7 @@ CREATE TABLE IF NOT EXISTS edges (
   target_name TEXT,
   properties TEXT,
   location_in_columns INTEGER NOT NULL DEFAULT 0,
+  call_position INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (source_id) REFERENCES nodes(id) ON DELETE CASCADE,
   FOREIGN KEY (target_id) REFERENCES nodes(id) ON DELETE CASCADE
 )";
@@ -93,6 +110,10 @@ CREATE TABLE IF NOT EXISTS unresolved_refs (
 
 // Indexes ----------------------------------------------------------------
 
+pub(crate) const CREATE_EDGE_OCCURRENCE_INDEX: &str = "\
+CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_source_target_type_location \
+ON edges(source_id, target_id, type, file_path, line, call_position)";
+
 const CREATE_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path)",
     "CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(type)",
@@ -103,7 +124,6 @@ const CREATE_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type)",
     "CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file_path)",
     "CREATE INDEX IF NOT EXISTS idx_edges_target_name ON edges(target_name)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_source_target_type_location ON edges(source_id, target_id, type, file_path, line)",
     "CREATE INDEX IF NOT EXISTS idx_unresolved_file ON unresolved_refs(file_path)",
 ];
 
@@ -115,7 +135,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_nodes USING fts5(
   content='nodes', content_rowid='rowid'
 )";
 
-const CREATE_FTS_TRIGGERS: &[&str] = &[
+pub(crate) const CREATE_FTS_TRIGGERS: &[&str] = &[
     "\
 CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN
   INSERT INTO fts_nodes(rowid, name, qualified_name, signature, doc_comment, file_path, name_tokens)
@@ -134,6 +154,88 @@ CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN
   VALUES (new.rowid, new.name, new.qualified_name, new.signature, new.doc_comment, new.file_path, new.name_tokens);
 END",
 ];
+
+// Opening a previously indexed root is normally read-only. Check the
+// migration inputs and every object initialized below in the same SQLite
+// snapshot. Missing, legacy or unrecognized state takes the full path.
+// Never skip a pending fact extraction just because its schema is current.
+fn schema_current(conn: &Connection) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let current = tx.query_row(
+        "SELECT COUNT(*) = 3
+         AND SUM(key='fact_extraction_version' AND value=?1) = 1
+         FROM index_metadata WHERE key IN
+         ('fact_extraction_version', 'generation', 'full_reindex_required')",
+        [FACT_EXTRACTION_VERSION],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !current {
+        return Ok(false);
+    }
+
+    // Preparing the projection validates the migration columns without
+    // reading any facts, even for a manually downgraded database.
+    tx.prepare(
+        "SELECT n.rust_impl_owner_id, n.body_in_signature, n.is_test, n.name_tokens,
+                e.file_path, e.line, e.target_name, e.call_position, e.location_in_columns
+         FROM nodes n, edges e LIMIT 0",
+    )?;
+    // Preparing four SQL aggregates and their IN lists costs more
+    // than reading the small catalogue directly. Check exact pairs:
+    // e.g. a trigger with an index's name cannot stand in for it.
+    const REQUIRED: &[(&str, &str)] = &[
+        ("table", "nodes"),
+        ("table", "edges"),
+        ("table", "file_hashes"),
+        ("table", "unresolved_refs"),
+        ("table", "rust_impl_owners"),
+        ("table", "js_exports"),
+        ("table", "js_delegates"),
+        ("table", "js_wiring"),
+        ("table", "go_receivers"),
+        ("table", "ts_receivers"),
+        ("table", "python_receivers"),
+        ("table", "fts_nodes"),
+        ("index", "idx_js_delegates"),
+        ("index", "idx_js_wiring_file"),
+        ("index", "idx_js_wiring_target"),
+        ("index", "idx_nodes_rust_impl_owner"),
+        ("index", "idx_edges_source_target_type_location"),
+        ("index", "idx_nodes_file"),
+        ("index", "idx_nodes_type"),
+        ("index", "idx_nodes_name"),
+        ("index", "idx_nodes_is_test"),
+        ("index", "idx_edges_source_type"),
+        ("index", "idx_edges_target"),
+        ("index", "idx_edges_type"),
+        ("index", "idx_edges_file"),
+        ("index", "idx_edges_target_name"),
+        ("index", "idx_unresolved_file"),
+        ("trigger", "nodes_ai"),
+        ("trigger", "nodes_ad"),
+        ("trigger", "nodes_au"),
+    ];
+    let mut seen = [false; REQUIRED.len()];
+    let mut stmt = tx.prepare("SELECT type,name FROM main.sqlite_schema")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind = row.get_ref(0)?;
+        let name = row.get_ref(1)?;
+        let (Ok(kind), Ok(name)) = (kind.as_str(), name.as_str()) else {
+            return Ok(false);
+        };
+        if kind == "index" && matches!(name, "idx_edges_source" | "idx_edges_source_target_type") {
+            return Ok(false);
+        }
+        if let Some(i) = REQUIRED.iter().position(|item| *item == (kind, name)) {
+            if seen[i] {
+                return Ok(false);
+            }
+            seen[i] = true;
+        }
+    }
+    Ok(seen.into_iter().all(|present| present))
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -159,6 +261,14 @@ pub fn initialize_database(db_path: &str) -> rusqlite::Result<Connection> {
     // that aren't actual rows in the nodes table.
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // A persistent host can keep a connection per worktree. Limit the
+    // suggested page cache for each connection, in KiB. This is a local
+    // pager setting and does not change page size or durability on disk.
+    conn.pragma_update(None, "cache_size", -512)?;
+
+    if schema_current(&conn).unwrap_or(false) {
+        return Ok(conn);
+    }
 
     // -- Core tables ------------------------------------------------------
     conn.execute_batch(CREATE_NODES)?;
@@ -170,6 +280,18 @@ pub fn initialize_database(db_path: &str) -> rusqlite::Result<Connection> {
     // A failed initializer must not mark old source facts as the new version.
     let migration = conn.unchecked_transaction()?;
     conn.execute_batch(CREATE_RUST_IMPL_OWNERS)?;
+    conn.execute_batch(CREATE_JS_DELEGATION)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS go_receivers(
+        file_path TEXT PRIMARY KEY, facts TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ts_receivers(
+        file_path TEXT PRIMARY KEY, facts TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS python_receivers(
+        file_path TEXT PRIMARY KEY, facts TEXT NOT NULL
+    ) WITHOUT ROWID",
+    )?;
     let has_impl_owner = conn
         .prepare("PRAGMA table_info(nodes)")?
         .query_map([], |row| row.get::<_, String>(1))?
@@ -237,6 +359,14 @@ fn migrate_fact_extraction_version(conn: &Connection) -> rusqlite::Result<bool> 
         )
         .optional()?;
     let requires_reindex = stored.as_deref() != Some(FACT_EXTRACTION_VERSION);
+    if requires_reindex {
+        // Previously this was an unquoted crate name. The new target
+        // descriptor is recomputed from Cargo.toml during the same rebuild.
+        conn.execute(
+            "DELETE FROM index_metadata WHERE key IN ('rust_package','rust_library','rust_nominals','rust_nominal_gap')",
+            [],
+        )?;
+    }
     conn.execute(
         "INSERT INTO index_metadata (key, value) VALUES ('fact_extraction_version', ?1) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -298,12 +428,17 @@ fn migrate_edge_evidence(conn: &Connection) -> rusqlite::Result<bool> {
     let has_file_path = columns.iter().any(|column| column == "file_path");
     let has_line = columns.iter().any(|column| column == "line");
     let has_target_name = columns.iter().any(|column| column == "target_name");
+    let has_call_position = columns.iter().any(|column| column == "call_position");
     let legacy_unique_index_exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_source_target_type')",
         [],
         |row| row.get(0),
     )?;
-    let migrated = !has_file_path || !has_line || !has_target_name || legacy_unique_index_exists;
+    let migrated = !has_file_path
+        || !has_line
+        || !has_target_name
+        || !has_call_position
+        || legacy_unique_index_exists;
 
     if !has_file_path {
         conn.execute_batch("ALTER TABLE edges ADD COLUMN file_path TEXT NOT NULL DEFAULT ''")?;
@@ -315,10 +450,21 @@ fn migrate_edge_evidence(conn: &Connection) -> rusqlite::Result<bool> {
         conn.execute_batch("ALTER TABLE edges ADD COLUMN target_name TEXT")?;
     }
 
+    // Earlier occurrence keys collapsed calls on a single line. Recreate
+    // the key and request a source pass in this same migration transaction:
+    // positions overwritten by the old writer cannot be recovered from JSON.
+    if !has_call_position {
+        conn.execute_batch(
+            "ALTER TABLE edges ADD COLUMN call_position INTEGER NOT NULL DEFAULT 0;
+             DROP INDEX IF EXISTS idx_edges_source_target_type_location",
+        )?;
+    }
+
     // The old index is owned by GraphStore in pre-v2 databases.  Removing it
     // before the new location-aware index is created allows all call sites to
     // be persisted after the mandated rebuild.
     conn.execute_batch("DROP INDEX IF EXISTS idx_edges_source_target_type")?;
+    conn.execute_batch(CREATE_EDGE_OCCURRENCE_INDEX)?;
     Ok(migrated)
 }
 
@@ -370,6 +516,85 @@ mod tests {
     /// Helper: initialize an in-memory database and return the connection.
     fn setup() -> Connection {
         initialize_database(":memory:").expect("schema creation should succeed on :memory:")
+    }
+
+    #[test]
+    fn current_schema_requires_matching_names_and_object_kinds() {
+        let c = initialize_database(":memory:").unwrap();
+        assert!(schema_current(&c).unwrap());
+        c.execute_batch(
+            "DROP INDEX idx_edges_file;
+            CREATE TRIGGER idx_edges_file AFTER INSERT ON edges BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        assert!(!schema_current(&c).unwrap());
+        c.execute_batch("CREATE INDEX idx_edges_file ON edges(file_path)")
+            .unwrap();
+        assert!(schema_current(&c).unwrap());
+        c.execute_batch(
+            "CREATE INDEX idx_edges_source_target_type ON edges(source_id,target_id,type)",
+        )
+        .unwrap();
+        assert!(!schema_current(&c).unwrap());
+    }
+
+    #[test]
+    fn page_cache_budget_is_per_connection_including_reopens() {
+        let database = NamedTempFile::new().unwrap();
+        let path = database.path().to_str().unwrap();
+        let other = Connection::open(path).unwrap();
+        let budget = |c: &Connection| -> i64 {
+            c.pragma_query_value(None, "cache_size", |row| row.get(0))
+                .unwrap()
+        };
+        other.pragma_update(None, "cache_size", -1024).unwrap();
+        for _ in 0..2 {
+            let c = initialize_database(path).unwrap();
+            assert_eq!(budget(&c), -512);
+            assert_eq!(budget(&other), -1024);
+        }
+    }
+
+    #[test]
+    fn current_schema_reopens_read_only_and_rechecks_migration_inputs() {
+        let database = NamedTempFile::new().unwrap();
+        let path = database.path().to_str().unwrap();
+        let c = initialize_database(path).unwrap();
+        assert!(schema_current(&c).unwrap());
+        c.execute_batch(
+            "UPDATE index_metadata SET value='1' WHERE key='full_reindex_required';
+             CREATE TRIGGER deny_marker BEFORE UPDATE ON index_metadata
+             BEGIN SELECT RAISE(ABORT, 'unexpected marker write'); END;",
+        )
+        .unwrap();
+        let opened = initialize_database(path).unwrap();
+        assert_eq!(opened.total_changes(), 0);
+        assert_eq!(
+            opened
+                .query_row(
+                    "SELECT value FROM index_metadata WHERE key='full_reindex_required'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "1"
+        );
+        drop(opened);
+        c.execute_batch("DROP TRIGGER deny_marker").unwrap();
+        for damage in [
+            "DROP INDEX idx_nodes_type",
+            "DROP TRIGGER nodes_au",
+            "DROP TABLE go_receivers",
+            "CREATE INDEX idx_edges_source ON edges(source_id)",
+            "DELETE FROM index_metadata WHERE key='generation'",
+            "UPDATE index_metadata SET value='old' WHERE key='fact_extraction_version'",
+            "ALTER TABLE nodes DROP COLUMN body_in_signature",
+        ] {
+            c.execute_batch(damage).unwrap();
+            assert!(!schema_current(&c).unwrap_or(false), "{damage}");
+            let repaired = initialize_database(path).unwrap();
+            assert!(schema_current(&repaired).unwrap(), "{damage}");
+        }
     }
 
     #[test]
@@ -620,6 +845,7 @@ mod tests {
             "target_name",
             "properties",
             "location_in_columns",
+            "call_position",
         ] {
             assert!(
                 columns.contains(&col.to_string()),

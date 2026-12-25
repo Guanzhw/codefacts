@@ -3,8 +3,18 @@
 //! Retrieval is lexical candidate selection. Source excerpts remain attributable
 //! to current file hashes; ranking never changes relationship confidence.
 
+mod call_lines;
 mod definitions;
+mod package;
+mod patch;
+mod preview;
+mod properties;
+mod qualified;
+pub(crate) use patch::MAX_PATCH_BYTES;
+mod routes;
 mod sites;
+mod spelling;
+pub(super) use spelling::bare as simple_name;
 mod state;
 mod test_scopes;
 
@@ -71,6 +81,7 @@ struct NodeCatalog {
 
 impl NodeCatalog {
     /// The store's complete snapshot already has canonical order and unique IDs.
+    #[cfg(test)]
     fn from_all_nodes(nodes: Vec<CodeNode>) -> Self {
         let by_id = nodes
             .iter()
@@ -184,6 +195,23 @@ impl CodeFacts {
             .transpose()?
             .flatten();
         let freshness = self.refresh()?;
+        // Keep unknown, qualified or compound questions on the ordinary
+        // lexical path. A specific question may expose eligible source lines.
+        if let Some(query) = options.query.filter(|q| q.len() <= MAX_QUERY_CHARS) {
+            let q = query.trim();
+            if let Some(pair) = call_lines::question(q) {
+                if let Some(out) = self.call_outline(pair, scope.as_deref(), budget, &freshness)? {
+                    return Ok(out);
+                }
+            }
+            let name = spelling::caller_name(query)
+                .or_else(|| (spelling::bare(q) && query_terms(q).is_empty()).then_some(q));
+            if let Some(name) = name {
+                if let Some(text) = self.name_view(name, scope.as_deref(), budget, &freshness)? {
+                    return Ok(text);
+                }
+            }
+        }
         let hashes = self.store.get_file_hashes()?;
         let mut output = header(&freshness, budget);
         let mut sources = HashMap::<String, Source>::new();
@@ -303,7 +331,9 @@ impl CodeFacts {
             scoped_files.len()
         );
 
+        let header_end = output.len();
         let mut ranked_candidates = Vec::new();
+        let mut initializers = Vec::new();
         let excerpts = if let Some(query) = options.query {
             let terms = query_terms(query);
             if terms.is_empty() {
@@ -311,6 +341,7 @@ impl CodeFacts {
                     "query needs at least one searchable code or behavior term".into(),
                 ));
             }
+            self.route_hint(query, scope.as_deref(), &mut output, budget)?;
             card_query_echo(&mut output, &terms, budget);
             let indexed = self.store.retrieval_hashes()?;
             let current: HashSet<_> = hashes.keys().chain(manifests.iter()).cloned().collect();
@@ -347,7 +378,7 @@ impl CodeFacts {
                     .map(|hit| hit.file_path.clone())
                     .collect::<Vec<_>>(),
             )?;
-            self.task_excerpts(
+            let seeds = self.task_excerpts(
                 &hits,
                 &terms,
                 &query_identifiers(query),
@@ -356,11 +387,31 @@ impl CodeFacts {
                 &mut sources,
                 &mut gaps,
                 &mut ranked_candidates,
-            )?
+            )?;
+            // A spaced identifier can lose frequent words such as "on" in
+            // ordinary task recall. Keep those hits and also look up its joined
+            // spelling, without changing the normal ranking or graph seeds.
+            let mut key_hits = Vec::new();
+            if let Some(joined) = properties::joined(query).filter(|_| {
+                hits.iter()
+                    .any(|h| properties::script(&h.file_path).is_some())
+            }) {
+                for hit in self.store.search_retrieval(&joined, scope.as_deref(), 32)? {
+                    let path = &hit.file_path;
+                    if hashes.contains_key(path)
+                        && properties::script(path).is_some()
+                        && self.load_exploration_source(path, &hashes, &mut sources, &mut gaps)
+                    {
+                        key_hits.push(hit);
+                    }
+                }
+            }
+            key_hits.extend(hits);
+            initializers = properties::collect(query, &key_hits, &sources);
+            seeds
         } else {
-            catalog = NodeCatalog::from_all_nodes(self.store.get_all_nodes()?);
             self.orientation_excerpts(
-                &catalog.nodes,
+                &mut catalog,
                 &scoped_files,
                 &hashes,
                 &mut sources,
@@ -376,6 +427,7 @@ impl CodeFacts {
             &hashes,
             &mut sources,
             &mut gaps,
+            2,
         )?;
         if !gaps.is_empty() {
             let _ = writeln!(
@@ -385,19 +437,60 @@ impl CodeFacts {
                 gaps.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
             );
         }
-        if excerpts.is_empty() {
+        if excerpts.is_empty() && initializers.is_empty() {
             output.push_str("No matching verified source excerpts. Refine the query or path scope; this does not establish absence.\n");
         } else if let Some(query) = options.query {
-            render_cards(
-                &mut output,
-                card_sequence(excerpts, ranked_candidates),
-                &catalog.nodes,
-                &query_terms(query),
-                &sources,
-                budget,
-            )?;
+            properties::render(&mut output, &initializers, &sources, budget);
+            let insert_at = output.len();
+            let cards = card_sequence(excerpts, ranked_candidates);
+            let terms = query_terms(query);
+            let labels = qualified::labels(query);
+            // Two separate identifiers can give a lexical clue. Never displace
+            // a dotted name in the same query.
+            let pairs = if labels.is_empty() {
+                qualified::paired_labels(query)
+            } else {
+                Vec::new()
+            };
+            let paired = !pairs.is_empty();
+            let labels = if paired {
+                pairs.iter().map(String::as_str).collect()
+            } else {
+                labels
+            };
+            let shown = (!labels.is_empty()).then(|| {
+                cards
+                    .iter()
+                    .filter_map(|(e, _)| e.node_id.clone())
+                    .collect()
+            });
+            render_cards(&mut output, cards, &catalog.nodes, &terms, &sources, budget)?;
+            if let Some(shown) = shown {
+                let supplement = self.supplement_qualified(
+                    &labels,
+                    paired,
+                    &terms,
+                    scope.as_deref(),
+                    &mut catalog,
+                    &scoped_files,
+                    &shown,
+                    &hashes,
+                    &mut sources,
+                    budget.saturating_sub(output.len()),
+                )?;
+                output.insert_str(insert_at, &supplement);
+            }
         } else {
             render_excerpts(&mut output, excerpts, &sources, budget, true);
+            // Spend only unused space, leaving the original source and every
+            // follow-up locator intact even when the response is nearly full.
+            let room = budget
+                .saturating_sub(output.len())
+                .min(budget / 4)
+                .min(4800);
+            if let Some(entries) = self.package_entries(scope.as_deref(), &hashes, &sources, room) {
+                output.insert_str(header_end, &entries);
+            }
         }
         Ok(finish(output, budget))
     }
@@ -468,6 +561,7 @@ impl CodeFacts {
         let mut ranked = Vec::new();
         let mut seen = HashSet::new();
         let mut by_file = HashMap::<&str, Vec<&CodeNode>>::new();
+        let mut unmatched = HashSet::new();
         for node in nodes {
             by_file.entry(&node.file_path).or_default().push(node);
         }
@@ -506,6 +600,15 @@ impl CodeFacts {
             });
             let mut found = false;
             for node in owners {
+                // The owner text and terms are identical across overlapping windows.
+                // A previously scored match still suppresses a lexical fallback.
+                if seen.contains(&node.id) {
+                    found = true;
+                    continue;
+                }
+                if unmatched.contains(node.id.as_str()) {
+                    continue;
+                }
                 let Some(body) = owner_source(&lines, node) else {
                     gaps.push(format!(
                         "{}:{}-{}: invalid source span for {} {}",
@@ -519,13 +622,11 @@ impl CodeFacts {
                 };
                 let score = line_score(&body, terms);
                 if score == 0 {
+                    unmatched.insert(node.id.as_str());
                     continue;
                 }
                 found = true;
-                if !seen.insert(node.id.clone()) {
-                    continue;
-                }
-                let focus = best_line(&lines, node.start_line, node.end_line, terms);
+                seen.insert(node.id.clone());
                 let role = if detect_is_test_node(node) {
                     "test"
                 } else {
@@ -540,7 +641,7 @@ impl CodeFacts {
                         path: node.file_path.clone(),
                         start: node.start_line,
                         end: node.end_line,
-                        focus,
+                        focus: node.start_line,
                         node_id: Some(node.id.clone()),
                         reason: format!(
                             "{role}; complete {} {}; lexical candidate",
@@ -559,7 +660,7 @@ impl CodeFacts {
                         path: hit.file_path.clone(),
                         start: hit.start_line,
                         end: hit.end_line,
-                        focus: best_line(&lines, hit.start_line, hit.end_line, terms),
+                        focus: hit.start_line,
                         node_id: None,
                         reason: format!(
                             "{}; lexical range (owner unavailable)",
@@ -635,10 +736,11 @@ impl CodeFacts {
         hashes: &HashMap<String, String>,
         sources: &mut HashMap<String, Source>,
         gaps: &mut Vec<String>,
+        hops: usize,
     ) -> Result<Vec<Excerpt>> {
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
-        // Leading implementation owners plus bounded two-step source context.
+        // Leading implementation owners plus bounded source context.
         // Other recalled owners remain available after connected candidates.
         let (primary, remaining): (Vec<_>, Vec<_>) =
             seeds.into_iter().enumerate().partition(|(i, e)| {
@@ -648,7 +750,7 @@ impl CodeFacts {
             add_excerpt(&mut selected, &mut seen, excerpt);
         }
         let mut frontier: Vec<_> = selected.iter().filter_map(|e| e.node_id.clone()).collect();
-        for _ in 0..2 {
+        for _ in 0..hops {
             if selected.len() >= 12 || frontier.is_empty() {
                 break;
             }
@@ -739,24 +841,28 @@ impl CodeFacts {
                         }
                     }
                 }
-                neighbors.sort_by(|a, b| {
-                    let relevance = |n: &CodeNode| {
-                        line_score(
-                            &format!(
-                                "{} {} {}",
-                                n.name,
-                                n.file_path,
-                                n.body.as_deref().unwrap_or("")
-                            ),
-                            terms,
+                let relevance = |n: &CodeNode| {
+                    line_score(
+                        &format!(
+                            "{} {} {}",
+                            n.name,
+                            n.file_path,
+                            n.body.as_deref().unwrap_or("")
+                        ),
+                        terms,
+                    )
+                };
+                if neighbors.len() > 1 {
+                    // One score per candidate. Sort preserves order for ties.
+                    neighbors.sort_by_cached_key(|(candidate, line, node, _)| {
+                        (
+                            std::cmp::Reverse(relevance(node)),
+                            *candidate,
+                            *line,
+                            node.id.as_str(),
                         )
-                    };
-                    relevance(b.2)
-                        .cmp(&relevance(a.2))
-                        .then_with(|| a.0.cmp(&b.0))
-                        .then_with(|| a.1.cmp(&b.1))
-                        .then_with(|| a.2.id.cmp(&b.2.id))
-                });
+                    });
+                }
                 let mut unique_neighbors = HashSet::new();
                 for (_, _, node, reason) in neighbors
                     .into_iter()
@@ -795,7 +901,7 @@ impl CodeFacts {
 
     fn orientation_excerpts(
         &self,
-        nodes: &[CodeNode],
+        catalog: &mut NodeCatalog,
         files: &BTreeSet<String>,
         hashes: &HashMap<String, String>,
         sources: &mut HashMap<String, Source>,
@@ -853,6 +959,9 @@ impl CodeFacts {
                 *count += 1;
             }
         }
+        // File roles and entry order depend only on paths. Other owners
+        // are fetched on demand by the same two-hop traversal as search.
+        catalog.load_files(&self.store, &selected)?;
         let mut excerpts = Vec::new();
         output.push_str("\nReading map (entry conventions and manifest evidence):\n");
         for path in &selected {
@@ -861,7 +970,8 @@ impl CodeFacts {
                 Ok(source) => {
                     let line_count = source.text.lines().count() as u32;
                     sources.insert(path.clone(), source);
-                    let entry_nodes: Vec<_> = nodes
+                    let entry_nodes: Vec<_> = catalog
+                        .nodes
                         .iter()
                         .filter(|n| {
                             &n.file_path == path
@@ -892,25 +1002,12 @@ impl CodeFacts {
                 Err(error) => gaps.push(format!("{path}: {error}")),
             }
         }
-        let node_files: HashMap<_, _> = nodes
-            .iter()
-            .map(|n| (n.id.as_str(), n.file_path.as_str()))
-            .collect();
-        let selected_set: HashSet<_> = selected.iter().map(String::as_str).collect();
-        let mut dependencies = BTreeSet::new();
-        for edge in self
+        let dependencies: BTreeSet<_> = self
             .store
-            .get_all_edges()?
-            .iter()
-            .filter(|e| e.kind == EdgeKind::Imports)
-        {
-            let Some(target) = node_files.get(edge.target.as_str()) else {
-                continue;
-            };
-            if edge.file_path != *target && selected_set.contains(edge.file_path.as_str()) {
-                dependencies.insert(format!("{}:{} -> {}", edge.file_path, edge.line, target));
-            }
-        }
+            .import_destinations(&selected)?
+            .into_iter()
+            .map(|(path, line, target)| format!("{path}:{line} -> {target}"))
+            .collect();
         if !dependencies.is_empty() {
             output.push_str("\nIndexed import destinations (static):\n");
             for dependency in dependencies.iter().take(12) {
@@ -1011,22 +1108,19 @@ fn entry_priority(path: &str) -> usize {
 
 fn line_score(line: &str, terms: &[String]) -> usize {
     let lower = crate::graph::retrieval::normalize_words(line);
+    // Short queries account for most calls. Avoid a new hash table for each
+    // source line while retaining term multiplicity and Unicode boundaries.
+    if terms.len() <= 4 {
+        return terms
+            .iter()
+            .filter(|q| lower.split_whitespace().any(|w| w == q.as_str()))
+            .count();
+    }
     let words: HashSet<_> = lower.split_whitespace().collect();
     terms
         .iter()
         .filter(|term| words.contains(term.as_str()))
         .count()
-}
-
-fn best_line(lines: &[&str], start: u32, end: u32, terms: &[String]) -> u32 {
-    (start..=end)
-        .filter_map(|line| {
-            lines
-                .get(line.saturating_sub(1) as usize)
-                .map(|text| (line, line_score(text, terms)))
-        })
-        .max_by(|(a, sa), (b, sb)| sa.cmp(sb).then_with(|| b.cmp(a)))
-        .map_or(start, |(line, _)| line)
 }
 
 fn node_excerpt(node: &CodeNode, reason: String) -> Excerpt {
@@ -1342,7 +1436,7 @@ fn render_cards(
     terms: &[String],
     sources: &HashMap<String, Source>,
     budget: usize,
-) -> Result<()> {
+) -> Result<usize> {
     if output.len() + CARD_FOOTER.len() + card_omission(cards.len()).len() > budget {
         return Err(CodeFactsError::Mcp(
             "mandatory exploration metadata exceeds max_bytes; narrow scope or increase max_bytes"
@@ -1402,25 +1496,49 @@ fn render_cards(
     }
     metadata_bytes += omission(retained).len();
     let allocation = (budget - metadata_bytes).checked_div(retained).unwrap_or(0);
-    for (index, (excerpt, _)) in cards.iter().take(retained).enumerate() {
+    let mut with_source = 0;
+    for (index, (excerpt, deferred)) in cards.iter().take(retained).enumerate() {
         let source = &sources[&excerpt.path];
         let lines: Vec<_> = source.text.split('\n').collect();
-        let focus = best_line(&lines, excerpt.start, excerpt.end, terms);
-        let body = (excerpt.start..=excerpt.end)
-            .map(|line| {
-                let text = lines[(line - 1) as usize];
-                format!("{line}: {}\n", text.strip_suffix('\r').unwrap_or(text))
-            })
-            .collect::<String>();
+        let mut body = String::new();
+        for line in excerpt.start..=excerpt.end {
+            let text = lines[(line - 1) as usize];
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            if text.len() > allocation.saturating_sub(body.len()) {
+                // A very large line may have a separate byte-range preview.
+                body.clear();
+                break;
+            }
+            let _ = writeln!(body, "{line}: {text}");
+            if body.len() > allocation {
+                body.clear();
+                break;
+            }
+        }
         let mut preview = String::new();
         let mut delivered = Vec::new();
-        let complete = body.len() <= allocation;
+        let complete = !body.is_empty();
         if complete {
             preview = body;
         } else {
-            // Keep the identity and strongest lexical evidence first, then
-            // spend the remaining share on surrounding whole source lines.
-            for (index, line) in [excerpt.start, focus]
+            let operations = !deferred
+                && excerpt
+                    .node_id
+                    .as_deref()
+                    .and_then(|id| by_id.get(id))
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Function | NodeKind::Method));
+            let anchors = preview::landmarks(&lines, excerpt, terms, allocation, operations);
+            let focus = anchors.get(1).copied().unwrap_or(excerpt.start);
+            let nearby = anchors
+                .iter()
+                .skip(1)
+                .copied()
+                .flat_map(|n| [n.saturating_sub(1), n.saturating_add(1)])
+                .filter(|n| *n > excerpt.start && *n <= excerpt.end);
+            let mut priority = anchors.clone();
+            priority.extend(nearby);
+            let picked = priority.len();
+            for (index, line) in priority
                 .into_iter()
                 .chain(focus + 1..=excerpt.end)
                 .chain((excerpt.start + 1..focus).rev())
@@ -1447,7 +1565,7 @@ fn render_cards(
                 if candidate.len() <= allocation {
                     preview = candidate;
                     delivered = candidate_lines;
-                } else if index >= 2 {
+                } else if index >= picked {
                     break;
                 }
             }
@@ -1463,6 +1581,7 @@ fn render_cards(
                 preview = fragment;
             }
         }
+        with_source += usize::from(!preview.is_empty());
         output.push_str(&frames[index].0);
         output.push_str(if preview.is_empty() {
             "[source omitted"
@@ -1480,7 +1599,7 @@ fn render_cards(
         output.len() <= budget,
         "card metadata/source accounting exceeded budget"
     );
-    Ok(())
+    Ok(with_source)
 }
 
 #[cfg(test)]
@@ -2667,6 +2786,62 @@ mod tests {
         assert_eq!(cards.len(), 36);
         assert_eq!(cards.last().unwrap().0.start, 36);
         assert!(cards.iter().all(|(_, deferred)| !deferred));
+    }
+
+    #[test]
+    fn long_previews_keep_operation_lines_beyond_matching_signatures_and_comments() {
+        let pad = "    // unrelated heading\n".repeat(90);
+        let text = format!(
+            "fn upload_object(bucket: &Bucket) {{\n    // upload object, upload, object, bucket, send\n{pad}    let bytes = bucket.bytes();\n{pad}    bucket.send(bytes);\n}}\n"
+        );
+        let sources = card_source("fixture.rs", &text);
+        let mut response = String::new();
+        render_cards(
+            &mut response,
+            card_sequence(vec![card_excerpt("fixture.rs", 1, 185, Some("id"))], vec![]),
+            &[card_node("id", "upload_object", "fixture.rs", 1, 185)],
+            &query_terms("How does upload_object read bucket bytes and send the result?"),
+            &sources,
+            2000,
+        )
+        .unwrap();
+        assert!(response.contains("1: fn upload_object"), "{response}");
+        assert!(
+            response.contains("93:     let bytes = bucket.bytes();\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("184:     bucket.send(bytes);\n"),
+            "{response}"
+        );
+        assert!(response.contains("[... source lines omitted ...]"));
+        assert!(response.len() <= 2000);
+    }
+
+    #[test]
+    fn a_named_guard_stays_visible_among_similar_operations() {
+        let filler = "    // more work\n".repeat(80);
+        let text = format!(
+            "fn route(item: Event) {{\n    // parse heading item current\n{filler}    data.open(parse, current, item);\n{filler}    if cache.heading(src) {{ return; }}\n{filler}    data.close(parse, current, item);\n}}\n"
+        );
+        let end = text.lines().count() as u32;
+        let sources = card_source("fixture.rs", &text);
+        let mut response = String::new();
+        render_cards(
+            &mut response,
+            card_sequence(vec![card_excerpt("fixture.rs", 1, end, Some("id"))], vec![]),
+            &[card_node("id", "route", "fixture.rs", 1, end)],
+            &query_terms("parse heading item current"),
+            &sources,
+            1600,
+        )
+        .unwrap();
+        assert!(
+            response.contains("164:     if cache.heading(src) { return; }\n"),
+            "{response}"
+        );
+        assert!(response.contains("[... source lines omitted ...]"));
+        assert!(response.len() <= 1600);
     }
 
     #[test]
