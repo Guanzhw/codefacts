@@ -459,7 +459,12 @@ mod tests {
         assert_eq!(first["review"]["sites"][0], all["review"]["sites"][0]);
         let before = path.metadata().unwrap().modified().unwrap();
         fs::write(&path, body.replace("Client()", "Others()")).unwrap();
-        fs::File::open(&path).unwrap().set_modified(before).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
         // Before the second writer even announces a new generation, a
         // mismatched source hash must already prevent any cached result.
         let def = f
@@ -477,7 +482,12 @@ mod tests {
         assert_eq!(query(20)["review"]["sites"], all["review"]["sites"]);
         assert_eq!(f.python_hints.borrow().entries.len(), 1);
         fs::write(&path, body.replace("Client()", "Others()")).unwrap();
-        fs::File::open(&path).unwrap().set_modified(before).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
         let second = CodeFacts::open_with_lsp(repo, &file, LspMode::Off).unwrap();
         second.refresh().unwrap();
         let after = query(20);
@@ -559,7 +569,12 @@ mod tests {
             let mut changed = text.as_bytes().to_vec();
             changed[0] = b'!';
             fs::write(&file, changed).unwrap();
-            fs::File::open(&file).unwrap().set_modified(before).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(before)
+                .unwrap();
             let mut stale = Vec::new();
             assert!(
                 f.python_review(&def, &mut stale, 10, generation).unwrap(),

@@ -1294,7 +1294,12 @@ func Block(){ { Primary := Right{}; Primary.Send() } }
     let state = repo.root.path().join("state.go");
     let stamp = fs::metadata(&state).unwrap().modified().unwrap();
     repo.put("state.go", &decl.replace("*Left", "Decoy"));
-    fs::File::open(&state).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&state)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     check_all(&f, Some(DECOY));
     drop(f);
     repo.put("state.go", &decl.replace("*Left", "Sender"));
@@ -1475,7 +1480,12 @@ fn paired_release_tags_predate_the_modern_directive() {
     let path = repo.root.path().join("value.go");
     let time = fs::metadata(&path).unwrap().modified().unwrap();
     repo.put("value.go", &target.replace("go1.8", "go1.9"));
-    fs::File::open(&path).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     check(&f, "Check", &[]);
     drop(f);
     repo.put("value.go", &target);
@@ -1511,7 +1521,12 @@ fn release_guarded_callers_share_only_their_own_build_evidence() {
     let path = repo.root.path().join("gated.go");
     let time = fs::metadata(&path).unwrap().modified().unwrap();
     repo.put("gated.go", &declared.replace("1.18", "1.19"));
-    fs::File::open(&path).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     check(&f, "Conditional", &[]);
     check(&f, "Ordinary", &[]);
     drop(f);
@@ -1722,7 +1737,12 @@ func Via(r Ring) {
     let path = repo.root.path().join("port.go");
     let mtime = fs::metadata(&path).unwrap().modified().unwrap();
     repo.put("port.go", &base.replace("Port[int]", "Wire[int]"));
-    fs::File::open(&path).unwrap().set_modified(mtime).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     check(&f, "Via", &[("32:13", "method:wire.go:Send:3")]);
     check(&f, "From", &[("29:15", "method:wire.go:Send:3")]);
     repo.put("port.go", &base.replace("Port[int]", "Sender"));
@@ -2001,7 +2021,12 @@ const (
     let p = repo.root.path().join("palette.go");
     let mtime = fs::metadata(&p).unwrap().modified().unwrap();
     repo.put("palette.go", &values.replace("= Green", "= Deep "));
-    fs::File::open(&p).unwrap().set_modified(mtime).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     check(&f, "Draw", &[("3:20", other)]);
     repo.put(
         "alias.go",
@@ -2818,7 +2843,12 @@ fn mutually_exclusive_platform_files_do_not_hide_the_active_receiver() {
     let path = repo.root.path().join("use.go");
     let mtime = fs::metadata(&path).unwrap().modified().unwrap();
     repo.put("use.go", &with_guard("!zz", PLATFORM_CALLER));
-    fs::File::open(&path).unwrap().set_modified(mtime).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     check(&f, "Guarded", &[]);
     drop(f);
     repo.put("use.go", &with_guard("!js", PLATFORM_CALLER));

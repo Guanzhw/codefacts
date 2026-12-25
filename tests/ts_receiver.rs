@@ -1369,7 +1369,9 @@ fn stable_method_ids_do_not_hide_receiver_changes_in_unchanged_callers() {
         ("//API.prototype.run = override;\n", true),
     ] {
         fs::write(&source, format!("{body}{extra}")).unwrap();
-        fs::File::open(&source)
+        fs::File::options()
+            .write(true)
+            .open(&source)
             .unwrap()
             .set_modified(stamp)
             .unwrap();
@@ -2292,7 +2294,12 @@ fn cross_module_mutations_invalidate_only_relevant_receiver_proofs() {
         check(false, false);
         let stamp = fs::metadata(&other).unwrap().modified().unwrap();
         write("//Parent.prototype.put=cb;");
-        fs::File::open(&other).unwrap().set_modified(stamp).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
         check(true, true);
         fs::write(&other, [0xff]).unwrap();
         check(false, false);
@@ -2543,7 +2550,12 @@ fn private_container_ties_own_constructor_and_empty_field_subclass_to_the_exact_
     let path = root.path().join("group.ts");
     let stamp = fs::metadata(&path).unwrap().modified().unwrap();
     mutate(&group.replace("new Out()", "new Bog()"));
-    fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     check(false);
     mutate(group);
     check(true);
@@ -2609,7 +2621,12 @@ fn container_field_change_rebinds_to_the_selected_base_even_with_a_homonymous_me
             .replace("extends X", "extends B"),
     )
     .unwrap();
-    fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     check(&[b, a]);
     fs::write(&path, original).unwrap();
     check(&[a, b]);
@@ -2791,7 +2808,12 @@ fn event_target_owns_just_its_own_instance_calls() {
     let time = fs::metadata(&peer).unwrap().modified().unwrap();
     check(&f, 2);
     fs::write(&peer, "var EventTarget = Fake;").unwrap();
-    fs::File::open(&peer).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&peer)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     check(&f, 0);
     drop(f);
     let f = open();
@@ -2914,7 +2936,12 @@ fn same_platform_base_does_not_join_overrides_or_parameter_calls() {
     }
     let time = fs::metadata(&other).unwrap().modified().unwrap();
     fs::write(&other, b.replace("EventTarget", "OtherTarget")).unwrap();
-    fs::File::open(&other).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&other)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     check(&f, "send", "");
     drop(f);
     let f = open();
@@ -2966,7 +2993,9 @@ fn reexported_class_mutations_follow_the_export_graph_without_selecting_a_target
         verify(&f, true);
         let time = fs::metadata(path("middle")).unwrap().modified().unwrap();
         init("middle", "export {default} from './origin';");
-        fs::File::open(path("middle"))
+        fs::File::options()
+            .write(true)
+            .open(path("middle"))
             .unwrap()
             .set_modified(time)
             .unwrap();
@@ -3351,7 +3380,12 @@ export function tag(a: A) {
     check(&f, true);
     let m = fs::metadata(&file).unwrap().modified().unwrap();
     fs::write(&file, source.replace("'key'", "'put'")).unwrap();
-    fs::File::open(&file).unwrap().set_modified(m).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(m)
+        .unwrap();
     check(&f, false);
     fs::write(&file, source).unwrap();
     check(&f, true);
@@ -3561,7 +3595,12 @@ proto.send = function() {
     check(&old, second, false);
     let stamp = fs::metadata(&file).unwrap().modified().unwrap();
     fs::write(&file, caller.replace("a.mjs", "b.mjs")).unwrap();
-    fs::File::open(&file).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     check(&old, first, false);
     check(&old, second, true);
     drop(old);
@@ -3691,7 +3730,12 @@ fn prototype_review_retracts_after_an_independent_module_overwrites_either_slot(
             check(&f, 1);
             let old = fs::metadata(&file).unwrap().modified().unwrap();
             fs::write(&file, &src).unwrap();
-            fs::File::open(&file).unwrap().set_modified(old).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
             check(&f, 0);
             check(&open(), 0);
             fs::remove_file(&file).unwrap();
@@ -3750,7 +3794,12 @@ fn symbol_members_do_not_erase_unrelated_conditional_type_trails() {
         source.replace("Symbol.toStringTag", "Shadow.toStringTag"),
     )
     .unwrap();
-    fs::File::open(&file).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     check(&facts, 0);
     check(&open(), 0);
     for bad in [
@@ -3812,7 +3861,12 @@ module.exports = Store;
     check(&f, true);
     let stamp = fs::metadata(&file).unwrap().modified().unwrap();
     fs::write(&file, initial.replace("out:", "put:")).unwrap();
-    fs::File::open(&file).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     check(&f, false);
     check(&open(), false);
     let obj = "{out: cb && (err => err)}";
@@ -4280,7 +4334,12 @@ fn unrelated_class_names_do_not_stand_in_for_overrides() {
     check(&f, true);
     let stamp = fs::metadata(&peer).unwrap().modified().unwrap();
     fs::write(&peer, base.replace("extends Box", "extends Bag")).unwrap();
-    fs::File::open(&peer).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&peer)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     check(&f, false);
     fs::write(&peer, base).unwrap();
     check(&open(), true);
@@ -4523,7 +4582,12 @@ fn commonjs_alternate_loads_revoke_proofs_and_unchanged_consumers_recover() {
     let t = fs::metadata(&extra).unwrap().modified().unwrap();
     assert_eq!(before.len(), after.len());
     fs::write(&extra, after).unwrap();
-    fs::File::open(&extra).unwrap().set_modified(t).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&extra)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
     check(&f, false);
     fs::rename(&extra, dir.path().join("extra.txt")).unwrap();
     check(&open(), true);

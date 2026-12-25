@@ -476,7 +476,13 @@ function handle(message) {
   if (mode === 'prime-shift' || mode === 'prime-group-shift') locations = locations.filter(l => l.range.start.line !== 2);
   record({ event: 'references', count: locations.length });
   if (mode === 'prime-late') {
-    setTimeout(() => send({ id: message.id, result: locations }), 4050);
+    // Start the definition checks 600 ms before the 5 s batch cutoff.
+    // The client reserves 100 ms for revalidation and either 1 s on
+    // Windows or 250 ms on Unix for process-tree cleanup. In both cases
+    // the reply arrives too late for the old 4 s budget.
+    const cleanup = process.platform === 'win32' ? 1000 : 250;
+    const delay = 5000 - cleanup - 100 - 600;
+    setTimeout(() => send({ id: message.id, result: locations }), delay);
     return;
   }
   send({ id: message.id, result: locations });

@@ -135,7 +135,12 @@ fn target_edits_and_incomplete_snapshot_preserve_scope() {
     let file = r.root.path().join("app/use.py");
     let time = file.metadata().unwrap().modified().unwrap();
     r.write("app/use.py", &FIELD.replace("Port()", "Else()"));
-    fs::File::open(&file).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     assert!(sites(&r.base()).is_empty());
     r.write("app/use.py", FIELD);
     check(&r.base(), "5:38", 4, "prepare");
@@ -282,7 +287,12 @@ fn a_large_target_borrows_one_caller_slot_without_caching_a_clipped_scan() {
         "app/base.py",
         &padded.replace("class Client:", "class OtherX:"),
     );
-    fs::File::open(file).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     let result =
         r.f.impact(ImpactOptions {
             symbol: "Client.ping",
@@ -320,7 +330,12 @@ fn inherited_self_sites_are_conditional_and_only_for_the_selected_override() {
         "app/use.py",
         &OVERRIDE.replace("Client(Parent)", "Client(Absent)"),
     );
-    fs::File::open(path).unwrap().set_modified(mtime).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     assert!(sites(&r.query("app/use.py", 20)).is_empty());
 }
 
@@ -446,7 +461,12 @@ fn review_constructed_module_siblings_without_losing_inherited_sites() {
         "tests/session.py",
         &BY_MODULE.replace("api.Client", "api.Others"),
     );
-    fs::File::open(changed).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(changed)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     assert!(constructed(&r.base()).is_empty());
     r.write("tests/session.py","from app.base import Client as C\nclass Runner:\n    def go(self):\n        x = C()\n        x.ping()\n");
     let j = r.base();
@@ -694,7 +714,12 @@ fn nested_relative_base_and_qualified_grandparent_stay_conditional() {
     let file = r.root.path().join(path);
     let time = file.metadata().unwrap().modified().unwrap();
     r.write(path, &caller.replace("..base", "..fake"));
-    fs::File::open(&file).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     assert!(sites(&r.base()).is_empty());
     r.write(path, &caller);
     for other in [

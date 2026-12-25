@@ -1206,7 +1206,7 @@ fn caller_questions_keep_the_literal_receiver_boundary_and_lexical_fallback() {
     let t = explore_name(root, &["Who calls doIt?"]);
     assert!(!t.contains("a.doIt()") && t.contains("b.doIt()"), "{t}");
 
-    fs::write(root.join("broken.py"), [b'\xff', b'\n']).unwrap();
+    fs::write(root.join("broken.py"), b"\xff\n").unwrap();
     fs::write(
         root.join("big.py"),
         format!("def test(obj):\n    obj.doIt('{}')\n", "x".repeat(4800)),

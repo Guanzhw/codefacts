@@ -768,7 +768,12 @@ fn impact_cursor_pages_conditional_calls_without_replaying_the_walk() {
     let stamp = fs::metadata(&path).unwrap().modified().unwrap();
     let edit = client.replace("p.put()", "p.get()");
     fs::write(&path, &edit).unwrap();
-    fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
     let changed = a.json(&["impact", "put", "--cursor", first]);
     assert_eq!(changed["status"], "stale_cursor", "{changed}");
     assert!(changed.get("review").is_none());

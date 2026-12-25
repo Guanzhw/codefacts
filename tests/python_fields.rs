@@ -261,7 +261,12 @@ fn projected_field_has_a_checked_origin_without_graph_or_test_inference() {
     let file = dir.path().join("app/container.py");
     let time = file.metadata().unwrap().modified().unwrap();
     write("app/container.py", &HOLDER.replace(".slot =", ".lost ="));
-    fs::File::open(file).unwrap().set_modified(time).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
     assert!(hits().is_empty());
     for bad in [
         HOLDER.replace("self.start()", "if ok: self.start()"),

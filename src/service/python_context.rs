@@ -403,7 +403,12 @@ mod tests {
         assert!(!f.receiver_snippets.borrow().0.is_empty());
         let before = path.metadata().unwrap().modified().unwrap();
         fs::write(&path, body.replace("Client()", "Others()")).unwrap();
-        fs::File::open(&path).unwrap().set_modified(before).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
         // Deliberately do not refresh. A stale caller must fail closed.
         let ctx = f.receiver_context(&def, &full, generation).unwrap();
         assert_eq!(ctx["rows"], json!([]));

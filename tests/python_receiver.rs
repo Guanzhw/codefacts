@@ -374,7 +374,12 @@ fn direct_initializer_call_requires_both_class_bodies_and_no_override() {
     let old = fs::metadata(&base).unwrap().modified().unwrap();
     assert_eq!(read(&f), found);
     fs::write(&base, parent.replace("self.value", "self.fetch")).unwrap();
-    fs::File::open(&base).unwrap().set_modified(old).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&base)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
     assert!(read(&f).is_empty());
     fs::write(&base, parent).unwrap();
     assert_eq!(read(&f), found);
